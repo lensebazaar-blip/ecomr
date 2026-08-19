@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>Cart</h1>
+  {% if items %}
+    <table class="table">
+      <thead>
+        <tr><th>Item</th><th>Qty</th><th>Line</th></tr>
+      </thead>
+      <tbody>
+        {% for i in items %}
+          <tr>
+            <td><a href="/product/{{ i.product.id }}">{{ i.product.name }}</a></td>
+            <td>
+              <form method="post" action="/cart/update/{{ i.product.id }}" class="qty">
+                <input type="number" name="quantity" min="0" value="{{ i.quantity }}" />
+                <button type="submit">Update</button>
+              </form>
+            </td>
+            <td>{{ (i.product.price_cents * i.quantity) | money }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="price">Total {{ total | money }}</p>
+    <form method="post" action="/checkout">
+      <button type="submit">Place order</button>
+    </form>
+  {% else %}
+    <p>Your cart is empty. Ask the assistant on the right for a kit, then add items without losing the thread.</p>
+  {% endif %}
+{% endblock %}

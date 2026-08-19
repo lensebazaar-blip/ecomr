@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block content %}
+  <section class="hero">
+    <h1>Gear that stays with you while you chat.</h1>
+    <p>Browse the catalog on the left. Keep one or more assistant threads on the right — they run concurrently and never drop when you change pages.</p>
+    <form class="search" method="get" action="/">
+      <input type="search" name="q" value="{{ q }}" placeholder="Search lenses, bags, lighting…" />
+      <select name="category" onchange="this.form.submit()">
+        <option value="">All categories</option>
+        {% for c in categories %}
+          <option value="{{ c }}" {% if c == category %}selected{% endif %}>{{ c }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Filter</button>
+    </form>
+  </section>
+  <section class="grid">
+    {% for p in products %}
+      <article class="card">
+        <a href="/product/{{ p.id }}">
+          <div class="emoji">{{ p.image_emoji }}</div>
+          <h2>{{ p.name }}</h2>
+          <p class="muted">{{ p.category }} · {{ p.sku }}</p>
+          <p>{{ p.description }}</p>
+          <p class="price">{{ p.price_cents | money }}</p>
+        </a>
+        <form method="post" action="/cart/add/{{ p.id }}?next={{ request.url.path }}">
+          <button type="submit">Add to cart</button>
+        </form>
+      </article>
+    {% else %}
+      <p>No products match that filter.</p>
+    {% endfor %}
+  </section>
+{% endblock %}

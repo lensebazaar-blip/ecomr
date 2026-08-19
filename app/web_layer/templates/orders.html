@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>Orders</h1>
+  {% if orders %}
+    <ul class="list">
+      {% for o in orders %}
+        <li>
+          <a href="/orders/{{ o.id }}">Order #{{ o.id }}</a>
+          — {{ o.total_cents | money }} · {{ o.status }}
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p>No orders yet.</p>
+  {% endif %}
+{% endblock %}
