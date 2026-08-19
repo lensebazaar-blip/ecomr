@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }} · Ecomr</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <div class="shop">
+      <header class="top">
+        <a class="brand" href="/">Ecomr</a>
+        <nav>
+          <a href="/">Catalog</a>
+          <a href="/cart">Cart{% if cart_count is defined and cart_count %} ({{ cart_count }}){% endif %}</a>
+          <a href="/orders">Orders</a>
+          <a href="/account">{% if user and not is_guest %}{{ user.display_name }}{% else %}Account{% endif %}</a>
+        </nav>
+      </header>
+      <main>
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+    <aside class="chat-rail" aria-label="Shopping assistant">
+      <div class="chat-head">
+        <div>
+          <strong>Live chat</strong>
+          <p class="muted">Stays open while you shop. Open several threads at once.</p>
+        </div>
+        <button type="button" id="new-chat" class="ghost">New thread</button>
+      </div>
+      <div id="chat-tabs" class="chat-tabs"></div>
+      <div id="chat-log" class="chat-log"></div>
+      <form id="chat-form" class="chat-form">
+        <textarea id="chat-input" rows="2" placeholder="Ask about lenses, kits, shipping…" required></textarea>
+        <button type="submit">Send</button>
+      </form>
+    </aside>
+  </div>
+  <script src="/static/chat.js" defer></script>
+</body>
+</html>

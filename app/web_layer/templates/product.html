@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+  <a class="back" href="/">← Catalog</a>
+  <article class="product-hero">
+    <div class="emoji big">{{ product.image_emoji }}</div>
+    <div>
+      <p class="muted">{{ product.category }} · {{ product.sku }}</p>
+      <h1>{{ product.name }}</h1>
+      <p>{{ product.description }}</p>
+      <p class="price">{{ product.price_cents | money }}</p>
+      <p class="muted">{{ product.inventory }} in stock</p>
+      <form method="post" action="/cart/add/{{ product.id }}?next=/product/{{ product.id }}">
+        <button type="submit">Add to cart</button>
+      </form>
+    </div>
+  </article>
+{% endblock %}

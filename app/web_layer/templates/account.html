@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>Account</h1>
+  {% if error %}<p class="error">{{ error }}</p>{% endif %}
+  {% if user and not is_guest %}
+    <p>Signed in as <strong>{{ user.display_name }}</strong> ({{ user.email }}).</p>
+    <form method="post" action="/account/logout"><button type="submit">Sign out</button></form>
+  {% else %}
+    <p class="muted">You are shopping as a guest. Cart and chats already follow this browser. Register to keep them.</p>
+    <div class="split-forms">
+      <form method="post" action="/account/register" class="panel">
+        <h2>Create account</h2>
+        <label>Name <input name="display_name" required /></label>
+        <label>Email <input type="email" name="email" required /></label>
+        <label>Password <input type="password" name="password" minlength="8" required /></label>
+        <button type="submit">Register</button>
+      </form>
+      <form method="post" action="/account/login" class="panel">
+        <h2>Sign in</h2>
+        <label>Email <input type="email" name="email" required /></label>
+        <label>Password <input type="password" name="password" required /></label>
+        <button type="submit">Sign in</button>
+      </form>
+    </div>
+  {% endif %}
+{% endblock %}

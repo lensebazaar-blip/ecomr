@@ -1,0 +1,16 @@
+[Unit]
+Description=Ecomr FastAPI storefront
+After=network.target
+
+[Service]
+Type=simple
+User=ecomr
+WorkingDirectory=/opt/ecomr
+Environment=SECRET_KEY=change-me
+Environment=DATABASE_URL=sqlite+aiosqlite:///./data/ecomr.db
+ExecStart=/opt/ecomr/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+  <a class="back" href="/orders">← Orders</a>
+  <h1>Order #{{ order.id }}</h1>
+  <p>{{ order.status }} · {{ order.total_cents | money }}</p>
+  <ul class="list">
+    {% for i in order.items %}
+      <li>{{ i.quantity }} × {{ i.product.name }} — {{ (i.unit_price_cents * i.quantity) | money }}</li>
+    {% endfor %}
+  </ul>
+{% endblock %}
