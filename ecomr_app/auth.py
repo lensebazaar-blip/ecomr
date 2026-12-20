@@ -155,25 +155,28 @@ def require_same_origin(request: Request) -> None:
 
 
 def check_login_rate_limit(db: Session, email: str, client_ip: str) -> None:
-    """Throttle repeated failed login attempts per email or IP using AuditLog."""
+    """Throttle repeated failed login attempts per (email, IP) or IP without locking out owners on other IPs."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=LOGIN_WINDOW_MINUTES)
-    email_failures = (
+    actor = email[:128]
+    ip_tag = f"ip={client_ip[:64]}"
+    pair_failures = (
         db.query(AuditLog)
         .filter(
             AuditLog.action == "login_failed",
-            AuditLog.actor == email,
+            AuditLog.actor == actor,
+            AuditLog.detail == ip_tag,
             AuditLog.created_at >= cutoff,
         )
         .count()
     )
-    if email_failures >= MAX_FAILED_LOGINS:
+    if pair_failures >= MAX_FAILED_LOGINS:
         raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in 15 minutes.")
     if client_ip:
         ip_failures = (
             db.query(AuditLog)
             .filter(
                 AuditLog.action == "login_failed",
-                AuditLog.detail == f"ip={client_ip}",
+                AuditLog.detail == ip_tag,
                 AuditLog.created_at >= cutoff,
             )
             .count()
@@ -183,5 +186,5 @@ def check_login_rate_limit(db: Session, email: str, client_ip: str) -> None:
 
 
 def record_failed_login(db: Session, email: str, client_ip: str) -> None:
-    db.add(AuditLog(actor=email, action="login_failed", detail=f"ip={client_ip}"))
+    db.add(AuditLog(actor=email[:128], action="login_failed", detail=f"ip={client_ip[:64]}"))
     db.commit()
