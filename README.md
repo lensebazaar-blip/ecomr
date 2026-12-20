@@ -22,8 +22,8 @@ Standalone WaveSpeedAI batch runner, cost-to-the-paisa CSV logger, IT Rules 2026
 # 2. Dry-run on 20 LensBazaar SKUs across all 3 models (zero spend)
 .venv/bin/python -m ai_studio_stage1.run_stage1 --limit 20 --dry-run
 
-# 3. Launch side-by-side comparison viewer
-.venv/bin/uvicorn ai_studio_stage1.viewer:app --host 0.0.0.0 --port 8000
+# 3. Launch side-by-side comparison viewer (localhost only)
+.venv/bin/uvicorn ai_studio_stage1.viewer:app --host 127.0.0.1 --port 8000
 
 # 4. Run live against WaveSpeed (20 SKUs x 3 models = 60 images ≈ $2.70 / ₹229.50)
 export WAVESPEED_API_KEY="..."
