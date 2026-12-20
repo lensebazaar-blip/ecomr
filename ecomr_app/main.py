@@ -585,6 +585,13 @@ def create_app(
             cap = get_setting_int(db, "assistant_spend_cap_credits")
             balance = get_credit_balance(db, user.id)
             within_cap = credits_needed <= cap
+            plan_allowed = not (user.plan_tier == "free" and not model.is_trial_allowed)
+            if not plan_allowed:
+                prompt_msg = f"Blocked: {model.display_name} is not available on the Free / Trial plan. Upgrade to Plus or Business."
+            elif not within_cap:
+                prompt_msg = f"Blocked: {credits_needed} credits exceeds admin assistant cap of {cap} credits per request."
+            else:
+                prompt_msg = f"This will use {credits_needed} credits for {item_count} images on {model.display_name}. Go ahead?"
             return {
                 "model_slug": model_slug,
                 "item_count": item_count,
@@ -592,12 +599,9 @@ def create_app(
                 "assistant_spend_cap_credits": cap,
                 "balance": balance,
                 "within_cap": within_cap,
-                "can_proceed": within_cap and balance >= credits_needed,
-                "confirmation_prompt": (
-                    f"This will use {credits_needed} credits for {item_count} images on {model.display_name}. Go ahead?"
-                    if within_cap
-                    else f"Blocked: {credits_needed} credits exceeds admin assistant cap of {cap} credits per request."
-                ),
+                "plan_allowed": plan_allowed,
+                "can_proceed": plan_allowed and within_cap and balance >= credits_needed,
+                "confirmation_prompt": prompt_msg,
             }
 
     # ---------- Compliance APIs ----------
