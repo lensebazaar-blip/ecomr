@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+data/
 ai_studio_stage1/outputs/
 ai_studio_stage1/sample_skus/*.jpg
 ai_studio_stage1/sample_skus/*.jpeg

@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ecomr
+      POSTGRES_USER: ecomr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecomr_dev_password}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecomr -d ecomr"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://ecomr:${POSTGRES_PASSWORD:-ecomr_dev_password}@postgres:5432/ecomr
+      REDIS_URL: redis://redis:6379/0
+      ECOMR_STORAGE_DIR: /data/drive
+      WAVESPEED_API_KEY: ${WAVESPEED_API_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - drivedata:/data/drive
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["rq", "worker", "--url", "redis://redis:6379/0", "ai_studio"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://ecomr:${POSTGRES_PASSWORD:-ecomr_dev_password}@postgres:5432/ecomr
+      REDIS_URL: redis://redis:6379/0
+      ECOMR_STORAGE_DIR: /data/drive
+      WAVESPEED_API_KEY: ${WAVESPEED_API_KEY:-}
+    volumes:
+      - drivedata:/data/drive
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  drivedata:

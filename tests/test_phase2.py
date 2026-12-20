@@ -1,0 +1,200 @@
+"""Phase 2 end-to-end tests: credit ledger, failed-job refund, moderation, 24h selfie purge, admin & compliance."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from ecomr_app.ledger import get_credit_balance
+from ecomr_app.main import create_app
+from ecomr_app.models import AIJob, AbuseReport, PolicyAcceptance, User
+from ecomr_app.selfie_cleanup import purge_expired_selfies
+
+
+def _sample_jpg_bytes() -> bytes:
+    img = Image.new("RGB", (200, 200), (40, 110, 190))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _make_client(tmp_path: Path) -> tuple[TestClient, Path]:
+    db_url = f"sqlite:///{tmp_path / 'test_ecomr.db'}"
+    drive = tmp_path / "drive"
+    app = create_app(database_url=db_url, storage_dir=drive)
+    return TestClient(app), drive
+
+
+def test_phase2_topup_generate_and_failed_job_refund(tmp_path: Path) -> None:
+    """Roadmap Done-when: test top-up -> generate image -> deliberately failed job returns credits."""
+    tc, _ = _make_client(tmp_path)
+    assert tc.get("/health").json()["status"] == "ok"
+
+    # 1. Test payment top-up (+250 credits)
+    topup = tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"})
+    assert topup.status_code == 200
+    assert topup.json()["balance"] == 250
+
+    # 2. Generate 1 image on flux-kontext-dev (10 credits)
+    ok_job = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Pure white studio background for contact lens box",
+            "rights_confirmed": "true",
+        },
+        files={"upload": ("sku28.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert ok_job.status_code == 200
+    body = ok_job.json()
+    assert body["status"] == "completed"
+    assert body["balance"] == 240
+    assert body["cost_paise"] == 213
+    assert tc.get(body["output_url"]).status_code == 200
+
+    # 3. Deliberately failed job must release reserved credits back to 240
+    fail_job = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Studio background",
+            "rights_confirmed": "true",
+            "simulate_failure": "true",
+        },
+        files={"upload": ("sku28.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert fail_job.status_code == 200
+    fail_body = fail_job.json()
+    assert fail_body["status"] == "failed"
+    assert fail_body["balance"] == 240  # reserved 10 credits returned!
+
+
+def test_moderation_rights_and_selfie_24h_deletion(tmp_path: Path) -> None:
+    tc, drive = _make_client(tmp_path)
+    tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"})
+
+    # Missing rights confirmation -> 400
+    r1 = tc.post(
+        "/api/studio/jobs",
+        data={"model_slug": "flux-kontext-dev", "prompt": "White studio", "rights_confirmed": "false"},
+        files={"upload": ("a.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert r1.status_code == 400
+
+    # Blocked prompt (deepfake / celebrity / counterfeit logo) -> 400
+    r2 = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Create a deepfake of a celebrity holding this box",
+            "rights_confirmed": "true",
+        },
+        files={"upload": ("a.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert r2.status_code == 400
+    assert "moderation" in r2.json()["detail"].lower()
+
+    # Selfie without explicit consent -> 400
+    r3 = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Virtual try-on frames",
+            "rights_confirmed": "true",
+            "is_selfie": "true",
+            "selfie_consent": "false",
+        },
+        files={"upload": ("selfie.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert r3.status_code == 400
+
+    # Selfie WITH consent -> succeeds, then 24h cleanup purges both input and output files
+    r4 = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Virtual try-on frames",
+            "rights_confirmed": "true",
+            "is_selfie": "true",
+            "selfie_consent": "true",
+        },
+        files={"upload": ("selfie.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert r4.status_code == 200
+    job_id = r4.json()["job_id"]
+    out_url = r4.json()["output_url"]
+    assert tc.get(out_url).status_code == 200
+
+    # Advance clock by 25 hours and purge expired selfies
+    sf = tc.app.state.session_factory
+    with sf() as db:
+        purged = purge_expired_selfies(
+            db,
+            storage_dir=drive,
+            now=datetime.now(timezone.utc) + timedelta(hours=25),
+        )
+        assert purged == 1
+        job = db.get(AIJob, job_id)
+        assert job is not None and job.selfie_purged_at is not None
+        assert job.input_path == "" and job.output_path == ""
+
+    assert tc.get(out_url).status_code == 404
+
+
+def test_trial_abuse_controls_and_assistant_cap(tmp_path: Path) -> None:
+    tc, _ = _make_client(tmp_path)
+
+    # First trial succeeds
+    t1 = tc.post("/api/studio/trial")
+    assert t1.status_code == 200
+    assert t1.json()["balance"] == 30
+
+    # Second trial on same account blocked
+    t2 = tc.post("/api/studio/trial")
+    assert t2.status_code == 400
+
+    # Assistant spend confirmation checks cap (default 200 cr)
+    plan_ok = tc.post("/api/assistant/plan", data={"model_slug": "flux-kontext-dev", "item_count": 3})
+    assert plan_ok.status_code == 200
+    assert plan_ok.json()["within_cap"] is True
+    assert plan_ok.json()["can_proceed"] is True
+    assert "30 credits" in plan_ok.json()["confirmation_prompt"]
+
+    plan_over = tc.post("/api/assistant/plan", data={"model_slug": "flux-kontext-max", "item_count": 10})
+    assert plan_over.status_code == 200
+    assert plan_over.json()["within_cap"] is False
+    assert plan_over.json()["can_proceed"] is False
+
+
+def test_admin_panel_settings_and_abuse_takedown_queue(tmp_path: Path) -> None:
+    tc, _ = _make_client(tmp_path)
+
+    # Policy acceptance recorded
+    acc = tc.post("/api/compliance/accept-policy", data={"doc_type": "dpa", "version": "2026-12-v2"})
+    assert acc.status_code == 200
+
+    # Report abuse -> appears in admin panel -> take down
+    rep = tc.post(
+        "/api/compliance/abuse-report",
+        data={"reporter_email": "buyer@example.com", "target_id": "job:1", "reason": "Trademark issue"},
+    )
+    assert rep.status_code == 200
+    report_id = rep.json()["report_id"]
+
+    admin_html = tc.get("/admin")
+    assert admin_html.status_code == 200
+    assert "Trademark issue" in admin_html.text
+
+    takedown = tc.post(f"/api/admin/abuse-reports/{report_id}", data={"status": "taken_down"})
+    assert takedown.status_code == 200
+    assert takedown.json()["status"] == "taken_down"
+
+    # Update management setting
+    upd = tc.post("/api/admin/settings", data={"key": "assistant_spend_cap_credits", "value": "150"})
+    assert upd.status_code == 200
+    assert tc.get("/").status_code == 200
