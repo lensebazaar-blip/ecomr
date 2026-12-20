@@ -12,14 +12,29 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from ai_studio_stage1.config import DEFAULT_INPUT_DIR, DEFAULT_STUDIO_PROMPT
 from ai_studio_stage1.cost_log import usd_to_inr_and_paise
 
-from .db import Base, create_db_engine, get_storage_dir, make_session_factory
+from .auth import (
+    can_access_drive_path,
+    check_login_rate_limit,
+    clear_session_cookie,
+    create_session,
+    get_current_user,
+    hash_password,
+    record_failed_login,
+    require_admin,
+    require_same_origin,
+    require_user,
+    revoke_session,
+    set_session_cookie,
+    verify_password,
+)
+from .db import Base, create_db_engine, ensure_schema_upgrades, get_storage_dir, make_session_factory
 from .ledger import (
     LedgerError,
     get_credit_balance,
@@ -83,6 +98,7 @@ def create_app(
 ) -> FastAPI:
     engine = create_db_engine(database_url)
     Base.metadata.create_all(bind=engine)
+    ensure_schema_upgrades(engine)
     session_factory = make_session_factory(engine)
     drive_root = (storage_dir or get_storage_dir()).resolve()
     drive_root.mkdir(parents=True, exist_ok=True)
@@ -95,18 +111,195 @@ def create_app(
     app.state.session_factory = session_factory
     app.state.storage_dir = drive_root
 
-    def _get_demo_user(db: Session) -> User:
-        user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
-        if user is None:
-            seed_defaults(db)
-            user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
-        assert user is not None
-        return user
-
     def _sample_skus() -> list[str]:
         if not DEFAULT_INPUT_DIR.exists():
             return []
         return sorted(p.name for p in DEFAULT_INPUT_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})
+
+    # ---------- Auth & Session APIs ----------
+
+    @app.post("/api/auth/signup")
+    def api_signup(
+        request: Request,
+        email: str = Form(...),
+        phone: str = Form(...),
+        password: str = Form(...),
+        full_name: str = Form(default=""),
+        device_id: str = Form(default=""),
+        accept_policies: bool = Form(default=False),
+    ) -> JSONResponse:
+        clean_email = email.strip().lower()
+        clean_phone = phone.strip()
+        if not clean_email or "@" not in clean_email:
+            raise HTTPException(status_code=400, detail="Valid email is required")
+        if clean_email == "admin@ecomr.com":
+            raise HTTPException(status_code=409, detail="Email is reserved")
+        if not clean_phone:
+            raise HTTPException(status_code=400, detail="Phone number is required")
+        if not accept_policies:
+            raise HTTPException(
+                status_code=400,
+                detail="You must accept the Terms, Privacy Policy, Acceptable Use Policy, and DPA to create an account",
+            )
+        try:
+            pw_hash = hash_password(password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with session_factory() as db:
+            if db.query(User).filter_by(email=clean_email).first() is not None:
+                raise HTTPException(status_code=409, detail="Email already registered")
+            if db.query(User).filter_by(phone=clean_phone).first() is not None:
+                raise HTTPException(status_code=409, detail="Phone number already registered")
+            user = User(
+                email=clean_email,
+                phone=clean_phone,
+                device_id=device_id.strip(),
+                full_name=full_name.strip() or clean_email.split("@")[0],
+                role="user",
+                password_hash=pw_hash,
+                plan_tier="free",
+                trial_granted=False,
+            )
+            db.add(user)
+            db.flush()
+            ip_addr = request.client.host if request.client else ""
+            for doc_type in ("terms", "privacy", "aup", "dpa"):
+                db.add(PolicyAcceptance(user_id=user.id, doc_type=doc_type, version="2026-12-v1", ip_address=ip_addr))
+            db.add(AuditLog(actor=user.email, action="user_signup", detail=f"role=user plan={user.plan_tier}"))
+            db.commit()
+            token = create_session(db, user)
+            resp = JSONResponse(
+                {
+                    "status": "ok",
+                    "user": {
+                        "id": user.id,
+                        "email": user.email,
+                        "full_name": user.full_name,
+                        "role": user.role,
+                        "plan_tier": user.plan_tier,
+                    },
+                    "session_token": token,
+                },
+                status_code=201,
+            )
+            set_session_cookie(resp, token, request)
+            return resp
+
+    @app.post("/api/auth/login")
+    def api_login(
+        request: Request,
+        email: str = Form(...),
+        password: str = Form(...),
+    ) -> JSONResponse:
+        clean_email = email.strip().lower()
+        client_ip = request.client.host if request.client else ""
+        with session_factory() as db:
+            check_login_rate_limit(db, clean_email, client_ip)
+            user = db.query(User).filter_by(email=clean_email).first()
+            if user is None or not verify_password(password, user.password_hash):
+                record_failed_login(db, clean_email, client_ip)
+                raise HTTPException(status_code=401, detail="Invalid email or password")
+            token = create_session(db, user)
+            db.add(AuditLog(actor=user.email, action="user_login", detail=f"role={user.role}"))
+            db.commit()
+            resp = JSONResponse(
+                {
+                    "status": "ok",
+                    "user": {
+                        "id": user.id,
+                        "email": user.email,
+                        "full_name": user.full_name,
+                        "role": user.role,
+                        "plan_tier": user.plan_tier,
+                    },
+                    "session_token": token,
+                }
+            )
+            set_session_cookie(resp, token, request)
+            return resp
+
+    @app.post("/api/auth/logout")
+    def api_logout(request: Request) -> JSONResponse:
+        with session_factory() as db:
+            revoke_session(db, request)
+        resp = JSONResponse({"status": "ok"})
+        clear_session_cookie(resp)
+        return resp
+
+    @app.get("/api/auth/me")
+    def api_me(request: Request) -> dict[str, Any]:
+        with session_factory() as db:
+            user = require_user(db, request)
+            return {
+                "id": user.id,
+                "email": user.email,
+                "full_name": user.full_name,
+                "role": user.role,
+                "plan_tier": user.plan_tier,
+            }
+
+    @app.post("/ui/login")
+    def ui_login(
+        request: Request,
+        email: str = Form(...),
+        password: str = Form(...),
+    ) -> Response:
+        require_same_origin(request)
+        clean_email = email.strip().lower()
+        client_ip = request.client.host if request.client else ""
+        with session_factory() as db:
+            try:
+                check_login_rate_limit(db, clean_email, client_ip)
+            except HTTPException as exc:
+                return RedirectResponse(url=f"/login?err={quote(str(exc.detail))}", status_code=303)
+            user = db.query(User).filter_by(email=clean_email).first()
+            if user is None or not verify_password(password, user.password_hash):
+                record_failed_login(db, clean_email, client_ip)
+                return RedirectResponse(url="/login?err=Invalid+email+or+password", status_code=303)
+            token = create_session(db, user)
+            db.add(AuditLog(actor=user.email, action="user_login", detail=f"role={user.role}"))
+            db.commit()
+            dest = "/admin" if user.role == "admin" else "/"
+            resp = RedirectResponse(url=dest, status_code=303)
+            set_session_cookie(resp, token, request)
+            return resp
+
+    @app.post("/ui/signup")
+    def ui_signup(
+        request: Request,
+        email: str = Form(...),
+        phone: str = Form(...),
+        password: str = Form(...),
+        full_name: str = Form(default=""),
+        accept_policies: bool = Form(default=False),
+    ) -> Response:
+        require_same_origin(request)
+        try:
+            api_resp = api_signup(
+                request=request,
+                email=email,
+                phone=phone,
+                password=password,
+                full_name=full_name,
+                device_id="",
+                accept_policies=accept_policies,
+            )
+        except HTTPException as exc:
+            return RedirectResponse(url=f"/login?err={quote(str(exc.detail))}", status_code=303)
+        payload = json.loads(api_resp.body.decode("utf-8"))
+        resp = RedirectResponse(url="/?msg=Account+created", status_code=303)
+        set_session_cookie(resp, payload["session_token"], request)
+        return resp
+
+    @app.post("/ui/logout")
+    def ui_logout(request: Request) -> RedirectResponse:
+        require_same_origin(request)
+        with session_factory() as db:
+            revoke_session(db, request)
+        resp = RedirectResponse(url="/login?msg=Signed+out", status_code=303)
+        clear_session_cookie(resp)
+        return resp
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -118,13 +311,16 @@ def create_app(
             }
 
     @app.get("/drive/{rel_path:path}")
-    def serve_drive_file(rel_path: str) -> FileResponse:
+    def serve_drive_file(rel_path: str, request: Request) -> FileResponse:
         target = (drive_root / rel_path).resolve()
         try:
-            target.relative_to(drive_root)
+            canonical_rel = target.relative_to(drive_root).as_posix()
         except ValueError as exc:
             raise HTTPException(status_code=403, detail="Invalid drive path") from exc
         with session_factory() as db:
+            user = require_user(db, request)
+            if not can_access_drive_path(user, canonical_rel):
+                raise HTTPException(status_code=403, detail="Access denied")
             purge_expired_selfies(db, storage_dir=drive_root)
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
@@ -135,7 +331,7 @@ def create_app(
     @app.post("/api/studio/trial")
     def api_claim_trial(request: Request) -> dict[str, Any]:
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             try:
                 entry = grant_trial_credits(db, user)
             except LedgerError as exc:
@@ -148,6 +344,7 @@ def create_app(
 
     @app.post("/api/studio/topup-test")
     def api_topup_test(
+        request: Request,
         pack_id: str = Form(default="pack_starter"),
     ) -> dict[str, Any]:
         if os.environ.get("WAVESPEED_API_KEY", "").strip() and os.environ.get("ECOMR_ALLOW_TEST_TOPUPS", "").lower() != "true":
@@ -156,7 +353,7 @@ def create_app(
                 detail="Test credit top-ups are disabled when WAVESPEED_API_KEY is configured (set ECOMR_ALLOW_TEST_TOPUPS=true to override).",
             )
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             packs = json.loads(get_setting(db, "credit_packs_json"))
             chosen = next((p for p in packs if p["id"] == pack_id), None)
             if chosen is None:
@@ -176,11 +373,13 @@ def create_app(
             }
 
     @app.post("/ui/topup-test")
-    def ui_topup_test(pack_id: str = Form(default="pack_starter")) -> RedirectResponse:
+    def ui_topup_test(request: Request, pack_id: str = Form(default="pack_starter")) -> RedirectResponse:
         try:
-            api_topup_test(pack_id=pack_id)
+            api_topup_test(request=request, pack_id=pack_id)
             return RedirectResponse(url="/?msg=Test+payment+credits+added", status_code=303)
         except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
             return RedirectResponse(url=f"/?err={quote(str(exc.detail))}", status_code=303)
 
     @app.post("/ui/trial")
@@ -189,12 +388,15 @@ def create_app(
             api_claim_trial(request)
             return RedirectResponse(url="/?msg=Trial+credits+granted", status_code=303)
         except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
             return RedirectResponse(url=f"/?err={quote(str(exc.detail))}", status_code=303)
 
     # ---------- AI Studio Job Submission ----------
 
     @app.post("/api/studio/jobs")
     async def api_create_job(
+        request: Request,
         model_slug: str = Form(...),
         prompt: str = Form(...),
         sample_sku: str = Form(default=""),
@@ -214,7 +416,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=verdict.reason)
 
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             model = db.get(AIModel, model_slug)
             if model is None or not model.active:
                 raise HTTPException(status_code=404, detail=f"Model '{model_slug}' not found")
@@ -312,6 +514,7 @@ def create_app(
 
     @app.post("/ui/jobs")
     async def ui_create_job(
+        request: Request,
         model_slug: str = Form(...),
         prompt: str = Form(...),
         sample_sku: str = Form(default=""),
@@ -323,6 +526,7 @@ def create_app(
     ) -> RedirectResponse:
         try:
             res = await api_create_job(
+                request=request,
                 model_slug=model_slug,
                 prompt=prompt,
                 sample_sku=sample_sku,
@@ -338,14 +542,19 @@ def create_app(
             note = f"Job #{res['job_id']} {res['status']} (balance: {res['balance']} credits)"
             return RedirectResponse(url=f"/?msg={quote(note)}", status_code=303)
         except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
             return RedirectResponse(url=f"/?err={quote(str(exc.detail))}", status_code=303)
 
     @app.get("/api/studio/jobs/{job_id}")
-    def api_get_job(job_id: int) -> dict[str, Any]:
+    def api_get_job(job_id: int, request: Request) -> dict[str, Any]:
         with session_factory() as db:
+            user = require_user(db, request)
             job = db.get(AIJob, job_id)
             if job is None:
                 raise HTTPException(status_code=404, detail="Job not found")
+            if job.user_id != user.id and user.role != "admin":
+                raise HTTPException(status_code=403, detail="Access denied")
             return {
                 "job_id": job.id,
                 "status": job.status,
@@ -363,13 +572,14 @@ def create_app(
 
     @app.post("/api/assistant/plan")
     def api_assistant_plan(
+        request: Request,
         model_slug: str = Form(default="flux-kontext-dev"),
         item_count: int = Form(default=10),
     ) -> dict[str, Any]:
         if item_count < 1 or item_count > 500:
             raise HTTPException(status_code=400, detail="item_count must be between 1 and 500")
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             model = db.get(AIModel, model_slug)
             if model is None:
                 raise HTTPException(status_code=404, detail="Unknown model")
@@ -377,6 +587,13 @@ def create_app(
             cap = get_setting_int(db, "assistant_spend_cap_credits")
             balance = get_credit_balance(db, user.id)
             within_cap = credits_needed <= cap
+            plan_allowed = not (user.plan_tier == "free" and not model.is_trial_allowed)
+            if not plan_allowed:
+                prompt_msg = f"Blocked: {model.display_name} is not available on the Free / Trial plan. Upgrade to Plus or Business."
+            elif not within_cap:
+                prompt_msg = f"Blocked: {credits_needed} credits exceeds admin assistant cap of {cap} credits per request."
+            else:
+                prompt_msg = f"This will use {credits_needed} credits for {item_count} images on {model.display_name}. Go ahead?"
             return {
                 "model_slug": model_slug,
                 "item_count": item_count,
@@ -384,12 +601,9 @@ def create_app(
                 "assistant_spend_cap_credits": cap,
                 "balance": balance,
                 "within_cap": within_cap,
-                "can_proceed": within_cap and balance >= credits_needed,
-                "confirmation_prompt": (
-                    f"This will use {credits_needed} credits for {item_count} images on {model.display_name}. Go ahead?"
-                    if within_cap
-                    else f"Blocked: {credits_needed} credits exceeds admin assistant cap of {cap} credits per request."
-                ),
+                "plan_allowed": plan_allowed,
+                "can_proceed": plan_allowed and within_cap and balance >= credits_needed,
+                "confirmation_prompt": prompt_msg,
             }
 
     # ---------- Compliance APIs ----------
@@ -403,7 +617,7 @@ def create_app(
         if doc_type not in {"terms", "privacy", "aup", "dpa"}:
             raise HTTPException(status_code=400, detail="doc_type must be terms, privacy, aup, or dpa")
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             rec = PolicyAcceptance(
                 user_id=user.id,
                 doc_type=doc_type,
@@ -439,75 +653,90 @@ def create_app(
 
     @app.post("/ui/abuse-report")
     def ui_abuse_report(
-        reporter_email: str = Form(default="pilot@lensbazaar.com"),
+        request: Request,
         target_type: str = Form(default="ai_output"),
         target_id: str = Form(...),
         reason: str = Form(...),
     ) -> RedirectResponse:
+        with session_factory() as db:
+            user = get_current_user(db, request)
+            if user is None:
+                return RedirectResponse(url="/login", status_code=303)
+            reporter_email = user.email
         res = api_abuse_report(reporter_email=reporter_email, target_type=target_type, target_id=target_id, reason=reason)
         note = f"Abuse report #{res['report_id']} logged in takedown queue"
         return RedirectResponse(url=f"/?msg={quote(note)}", status_code=303)
 
     @app.post("/api/compliance/delete-request")
-    def api_delete_request(reason: str = Form(default="DPDP user deletion request")) -> dict[str, Any]:
+    def api_delete_request(
+        request: Request,
+        reason: str = Form(default="DPDP user deletion request"),
+    ) -> dict[str, Any]:
         with session_factory() as db:
-            user = _get_demo_user(db)
+            user = require_user(db, request)
             db.add(AuditLog(actor=user.email, action="dpdp_deletion_request", detail=reason[:300]))
             db.commit()
             return {"status": "queued", "user": user.email}
 
-    # ---------- Admin APIs ----------
+    # ---------- Admin APIs (RBAC-Protected) ----------
 
     @app.post("/api/admin/settings")
     def api_update_settings(
+        request: Request,
         key: str = Form(...),
         value: str = Form(...),
     ) -> dict[str, Any]:
-        if key not in EDITABLE_SETTING_KEYS:
-            raise HTTPException(status_code=400, detail=f"Setting '{key}' is not editable")
-        clean_value = value.strip()
-        if not clean_value:
-            raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be empty")
-        if key in DECIMAL_SETTING_KEYS:
-            try:
-                parsed_dec = Decimal(clean_value)
-            except InvalidOperation as exc:
-                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a valid decimal number") from exc
-            if not parsed_dec.is_finite() or parsed_dec <= 0:
-                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a positive number")
-            clean_value = str(parsed_dec)
-        elif key in INT_SETTING_KEYS:
-            try:
-                parsed_int = int(clean_value)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a whole integer") from exc
-            if parsed_int < 0:
-                raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be negative")
-            clean_value = str(parsed_int)
         with session_factory() as db:
+            admin = require_admin(db, request)
+            if key not in EDITABLE_SETTING_KEYS:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' is not editable")
+            clean_value = value.strip()
+            if not clean_value:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be empty")
+            if key in DECIMAL_SETTING_KEYS:
+                try:
+                    parsed_dec = Decimal(clean_value)
+                except InvalidOperation as exc:
+                    raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a valid decimal number") from exc
+                if not parsed_dec.is_finite() or parsed_dec <= 0:
+                    raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a positive number")
+                clean_value = str(parsed_dec)
+            elif key in INT_SETTING_KEYS:
+                try:
+                    parsed_int = int(clean_value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a whole integer") from exc
+                if parsed_int < 0:
+                    raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be negative")
+                clean_value = str(parsed_int)
             row = db.get(StudioSetting, key)
             if row is None:
                 db.add(StudioSetting(key=key, value=clean_value))
             else:
                 row.value = clean_value
                 row.updated_at = datetime.now(timezone.utc)
-            db.add(AuditLog(actor="admin", action="setting_update", detail=f"{key}={clean_value}"))
+            db.add(AuditLog(actor=admin.email, action="setting_update", detail=f"{key}={clean_value}"))
             db.commit()
             return {"status": "ok", "key": key, "value": clean_value}
 
     @app.post("/ui/admin/settings")
-    def ui_update_settings(key: str = Form(...), value: str = Form(...)) -> RedirectResponse:
+    def ui_update_settings(request: Request, key: str = Form(...), value: str = Form(...)) -> RedirectResponse:
         try:
-            api_update_settings(key=key, value=value)
+            api_update_settings(request=request, key=key, value=value)
             return RedirectResponse(url="/admin?msg=Setting+updated", status_code=303)
         except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
+            if exc.status_code == 403:
+                raise
             return RedirectResponse(url=f"/admin?err={quote(str(exc.detail))}", status_code=303)
 
     @app.post("/api/admin/abuse-reports/{report_id}")
-    def api_resolve_abuse_report(report_id: int, status: str = Form(...)) -> dict[str, Any]:
-        if status not in {"under_review", "taken_down", "dismissed"}:
-            raise HTTPException(status_code=400, detail="Invalid status")
+    def api_resolve_abuse_report(report_id: int, request: Request, status: str = Form(...)) -> dict[str, Any]:
         with session_factory() as db:
+            admin = require_admin(db, request)
+            if status not in {"under_review", "taken_down", "dismissed"}:
+                raise HTTPException(status_code=400, detail="Invalid status")
             report = db.get(AbuseReport, report_id)
             if report is None:
                 raise HTTPException(status_code=404, detail="Report not found")
@@ -542,7 +771,7 @@ def create_app(
                     unpublished_job_id = job.id
             db.add(
                 AuditLog(
-                    actor="admin",
+                    actor=admin.email,
                     action="abuse_triage",
                     detail=f"report #{report_id} -> {status}"
                     + (f" (unpublished job #{unpublished_job_id})" if unpublished_job_id else ""),
@@ -552,28 +781,108 @@ def create_app(
             return {"status": report.status, "report_id": report.id, "unpublished_job_id": unpublished_job_id}
 
     @app.post("/ui/admin/abuse-reports/{report_id}")
-    def ui_resolve_abuse_report(report_id: int, status: str = Form(...)) -> RedirectResponse:
-        api_resolve_abuse_report(report_id=report_id, status=status)
-        return RedirectResponse(url="/admin?msg=Takedown+queue+updated", status_code=303)
+    def ui_resolve_abuse_report(report_id: int, request: Request, status: str = Form(...)) -> RedirectResponse:
+        try:
+            api_resolve_abuse_report(report_id=report_id, request=request, status=status)
+            return RedirectResponse(url="/admin?msg=Takedown+queue+updated", status_code=303)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
+            raise
 
     @app.post("/api/admin/purge-selfies")
-    def api_purge_selfies() -> dict[str, Any]:
+    def api_purge_selfies(request: Request) -> dict[str, Any]:
         with session_factory() as db:
+            require_admin(db, request)
             purged = purge_expired_selfies(db, storage_dir=drive_root)
             return {"status": "ok", "purged_count": purged}
 
     @app.post("/ui/admin/purge-selfies")
-    def ui_purge_selfies() -> RedirectResponse:
-        res = api_purge_selfies()
-        return RedirectResponse(url=f"/admin?msg=Purged+{res['purged_count']}+expired+selfie+jobs", status_code=303)
+    def ui_purge_selfies(request: Request) -> RedirectResponse:
+        try:
+            res = api_purge_selfies(request=request)
+            return RedirectResponse(url=f"/admin?msg=Purged+{res['purged_count']}+expired+selfie+jobs", status_code=303)
+        except HTTPException as exc:
+            if exc.status_code == 401:
+                return RedirectResponse(url="/login", status_code=303)
+            raise
 
     # ---------- HTML Views ----------
 
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(msg: str = "", err: str = "") -> HTMLResponse:
+        banner = ""
+        if msg:
+            banner = f"<div class='banner ok'>{html.escape(msg)}</div>"
+        elif err:
+            banner = f"<div class='banner err'>{html.escape(err)}</div>"
+        page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Sign In — Ecomr AI Studio</title>
+  <style>
+    body {{ margin:0; font-family:system-ui,-apple-system,sans-serif; background:#f8fafc; color:#0f172a; }}
+    header {{ background:#0f172a; color:#fff; padding:14px 24px; }}
+    main {{ max-width:880px; margin:32px auto; padding:0 20px; }}
+    .grid {{ display:grid; grid-template-columns:1fr 1fr; gap:18px; }}
+    @media (max-width:760px) {{ .grid {{ grid-template-columns:1fr; }} }}
+    .card {{ background:#fff; border:1px solid #e2e8f0; border-radius:10px; padding:18px; }}
+    .banner {{ padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }}
+    .banner.ok {{ background:#dcfce7; color:#166534; }}
+    .banner.err {{ background:#fee2e2; color:#991b1b; }}
+    label {{ display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }}
+    input {{ width:100%; padding:8px; border:1px solid #cbd5e1; border-radius:6px; font:inherit; font-size:13px; box-sizing:border-box; }}
+    .btn {{ margin-top:12px; padding:8px 14px; border-radius:6px; border:1px solid #2563eb; background:#2563eb; color:#fff; font:inherit; font-size:13px; cursor:pointer; }}
+    .muted {{ color:#64748b; font-size:12px; }}
+  </style>
+</head>
+<body>
+  <header><strong>Ecomr AI Studio — Sign In</strong></header>
+  <main>
+    {banner}
+    <div class="grid">
+      <div class="card">
+        <h2 style="margin:0 0 8px;font-size:16px">Sign In</h2>
+        <form method="post" action="/ui/login">
+          <label>Email</label>
+          <input type="email" name="email" placeholder="you@store.com" required>
+          <label>Password</label>
+          <input type="password" name="password" required>
+          <button class="btn" type="submit">Sign In</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2 style="margin:0 0 8px;font-size:16px">Create Store Account</h2>
+        <form method="post" action="/ui/signup">
+          <label>Store / Full Name</label>
+          <input type="text" name="full_name" placeholder="My Store" required>
+          <label>Email</label>
+          <input type="email" name="email" placeholder="owner@store.com" required>
+          <label>Phone (OTP / trial identity)</label>
+          <input type="text" name="phone" placeholder="+919876543210" required>
+          <label>Password (min 8 chars)</label>
+          <input type="password" name="password" minlength="8" required>
+          <label style="display:flex;gap:8px;align-items:flex-start;margin:10px 0 12px;font-weight:normal">
+            <input type="checkbox" name="accept_policies" value="true" required style="width:auto;margin-top:3px">
+            <span>I accept the Ecomr Terms of Service, Privacy Policy, Acceptable Use Policy, and Data Processing Addendum (v2026-12-v1).</span>
+          </label>
+          <button class="btn" type="submit">Create Account</button>
+        </form>
+      </div>
+    </div>
+  </main>
+</body>
+</html>"""
+        return HTMLResponse(page)
+
     @app.get("/", response_class=HTMLResponse)
-    def studio_home(msg: str = "", err: str = "") -> HTMLResponse:
+    def studio_home(request: Request, msg: str = "", err: str = "") -> Response:
         with session_factory() as db:
             purge_expired_selfies(db, storage_dir=drive_root)
-            user = _get_demo_user(db)
+            user = get_current_user(db, request)
+            if user is None:
+                return RedirectResponse(url="/login", status_code=303)
             balance = get_credit_balance(db, user.id)
             monthly_inr = get_monthly_spend_inr(db, user.id)
             plan_cap = get_plan_cap_inr(db, user.plan_tier)
@@ -646,6 +955,7 @@ def create_app(
             for e in ledger
         )
 
+        admin_link = "<a href='/admin'>Admin AI Studio &amp; Compliance</a>" if user.role == "admin" else ""
         page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -684,7 +994,7 @@ def create_app(
 <body>
   <header>
     <div><strong>Ecomr AI Studio — Phase 2</strong> <span class="muted" style="color:#cbd5e1">Credit Ledger · Redis/RQ · IT Rules 2026 &amp; DPDP</span></div>
-    <nav><a href="/">Customer Studio</a><a href="/admin">Admin AI Studio &amp; Compliance</a><a href="/health">Health JSON</a></nav>
+    <nav><a href="/">Customer Studio</a>{admin_link}<a href="/health">Health JSON</a><form method="post" action="/ui/logout" style="display:inline;margin-left:14px"><button class="btn sm" type="submit">Sign Out ({html.escape(user.email)})</button></form></nav>
   </header>
   <main>
     {banner}
@@ -775,8 +1085,13 @@ def create_app(
         return HTMLResponse(page)
 
     @app.get("/admin", response_class=HTMLResponse)
-    def admin_panel(msg: str = "") -> HTMLResponse:
+    def admin_panel(request: Request, msg: str = "", err: str = "") -> Response:
         with session_factory() as db:
+            user = get_current_user(db, request)
+            if user is None:
+                return RedirectResponse(url="/login", status_code=303)
+            if user.role != "admin":
+                raise HTTPException(status_code=403, detail="Administrator access required")
             models = db.query(AIModel).all()
             usd_inr = get_setting_decimal(db, "usd_inr_rate")
             floor_mult = get_setting_decimal(db, "margin_floor_multiplier")
@@ -784,7 +1099,11 @@ def create_app(
             reports = db.query(AbuseReport).order_by(AbuseReport.id.desc()).limit(25).all()
             audits = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(20).all()
 
-        banner = f"<div class='banner ok'>{html.escape(msg)}</div>" if msg else ""
+        banner = ""
+        if msg:
+            banner = f"<div class='banner ok'>{html.escape(msg)}</div>"
+        elif err:
+            banner = f"<div class='banner err'>{html.escape(err)}</div>"
         model_rows = ""
         for m in models:
             raw_inr, raw_paise = usd_to_inr_and_paise(Decimal(str(m.unit_price_usd)), usd_inr)
@@ -836,6 +1155,7 @@ def create_app(
     main {{ max-width:1320px; margin:0 auto; padding:20px 24px 48px; }}
     .card {{ background:#fff; border:1px solid #e2e8f0; border-radius:10px; padding:16px; margin-bottom:16px; overflow-x:auto; }}
     .banner.ok {{ background:#dcfce7; color:#166534; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }}
+    .banner.err {{ background:#fee2e2; color:#991b1b; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }}
     table {{ width:100%; border-collapse:collapse; font-size:13px; }}
     th, td {{ text-align:left; padding:8px; border-bottom:1px solid #e2e8f0; }}
     th {{ background:#f1f5f9; }}
@@ -847,7 +1167,7 @@ def create_app(
 <body>
   <header>
     <div><strong>Ecomr Admin — AI Studio &amp; Compliance</strong></div>
-    <nav><a href="/">Customer Studio</a><a href="/admin">Admin Panel</a></nav>
+    <nav><a href="/">Customer Studio</a><a href="/admin">Admin Panel</a><form method="post" action="/ui/logout" style="display:inline;margin-left:14px"><button class="btn" type="submit">Sign Out ({html.escape(user.email)})</button></form></nav>
   </header>
   <main>
     {banner}

@@ -23,8 +23,20 @@ class User(Base):
     phone: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
     device_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     full_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="user")  # user, admin
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     plan_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="free")  # free, plus, business
     trial_granted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

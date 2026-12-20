@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from ai_studio_stage1.config import DEFAULT_STUDIO_PROMPT, load_models
 
-from .models import AIModel, PolicyAcceptance, SavedPrompt, StudioSetting, User
+from .auth import hash_password, verify_password
+from .models import AIModel, PolicyAcceptance, SavedPrompt, StudioSetting, User, UserSession
+
+DEFAULT_DEMO_PASSWORD = "pilot-dev-pass"
+DEFAULT_ADMIN_PASSWORD = "admin-dev-pass"
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "usd_inr_rate": "85.00",
@@ -83,13 +88,26 @@ def seed_defaults(db: Session) -> None:
             ]
         )
 
+    is_local_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+    allow_default_dev_pw = is_local_sqlite or os.environ.get("ECOMR_SEED_DEV_PASSWORDS", "").lower() == "true"
+
+    env_demo_pw = os.environ.get("ECOMR_DEMO_USER_PASSWORD", "").strip()
+    env_admin_pw = os.environ.get("ECOMR_ADMIN_PASSWORD", "").strip()
+    demo_password = env_demo_pw or (DEFAULT_DEMO_PASSWORD if allow_default_dev_pw else "")
+    admin_password = env_admin_pw or (DEFAULT_ADMIN_PASSWORD if allow_default_dev_pw else "")
+
     demo_user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
-    if demo_user is None:
+    if demo_user is None and demo_password:
+        demo_phone = "+919999000001"
+        if db.query(User).filter_by(phone=demo_phone).first() is not None:
+            demo_phone = "seed-pilot-lensbazaar"
         demo_user = User(
             email="pilot@lensbazaar.com",
-            phone="+919999000001",
+            phone=demo_phone,
             device_id="demo-device-001",
             full_name="LensBazaar Pilot Store",
+            role="user",
+            password_hash=hash_password(demo_password),
             plan_tier="plus",
             trial_granted=False,
         )
@@ -104,6 +122,47 @@ def seed_defaults(db: Session) -> None:
                     ip_address="127.0.0.1",
                 )
             )
+    elif demo_user is not None and (
+        (env_demo_pw and not verify_password(env_demo_pw, demo_user.password_hash))
+        or (not demo_user.password_hash and demo_password)
+    ):
+        demo_user.password_hash = hash_password(env_demo_pw or demo_password)
+        db.query(UserSession).filter_by(user_id=demo_user.id).delete()
+
+    admin_user = db.query(User).filter_by(email="admin@ecomr.com").first()
+    if admin_user is None and admin_password:
+        admin_phone = "+919999000000"
+        if db.query(User).filter_by(phone=admin_phone).first() is not None:
+            admin_phone = "seed-admin-ecomr"
+        admin_user = User(
+            email="admin@ecomr.com",
+            phone=admin_phone,
+            device_id="admin-device-001",
+            full_name="Ecomr Platform Admin",
+            role="admin",
+            password_hash=hash_password(admin_password),
+            plan_tier="business",
+            trial_granted=True,
+        )
+        db.add(admin_user)
+        db.flush()
+        for doc_type in ("terms", "privacy", "aup", "dpa"):
+            db.add(
+                PolicyAcceptance(
+                    user_id=admin_user.id,
+                    doc_type=doc_type,
+                    version="2026-12-v1",
+                    ip_address="127.0.0.1",
+                )
+            )
+    elif admin_user is not None:
+        if env_admin_pw:
+            admin_user.role = "admin"
+        if (env_admin_pw and not verify_password(env_admin_pw, admin_user.password_hash)) or (
+            not admin_user.password_hash and admin_password
+        ):
+            admin_user.password_hash = hash_password(env_admin_pw or admin_password)
+            db.query(UserSession).filter_by(user_id=admin_user.id).delete()
 
     db.commit()
 
