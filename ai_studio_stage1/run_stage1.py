@@ -11,6 +11,7 @@ import json
 import shutil
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -254,7 +255,7 @@ def run_batch(
 
     mode = "live" if live else "dry-run"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    run_id = f"{ts}-{mode}"
+    run_id = f"{ts}-{mode}-{uuid.uuid4().hex[:6]}"
     run_dir = output_root / run_id
     (run_dir / "originals").mkdir(parents=True, exist_ok=True)
     (run_dir / "images").mkdir(parents=True, exist_ok=True)
