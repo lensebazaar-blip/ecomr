@@ -41,6 +41,25 @@ def discover_skus(input_dir: Path, limit: int) -> list[Path]:
     return files[:limit]
 
 
+def assign_sku_ids(skus: Sequence[Path]) -> list[tuple[str, Path]]:
+    """Assign a unique sku_id per file; disambiguate same-stem photos by extension."""
+    stem_counts: dict[str, int] = {}
+    for p in skus:
+        stem_counts[p.stem] = stem_counts.get(p.stem, 0) + 1
+    result: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for p in skus:
+        base = p.stem if stem_counts[p.stem] == 1 else f"{p.stem}__{p.suffix.lstrip('.').lower()}"
+        candidate = base
+        idx = 2
+        while candidate in seen:
+            candidate = f"{base}_{idx}"
+            idx += 1
+        seen.add(candidate)
+        result.append((candidate, p))
+    return result
+
+
 def estimate_run_cost(
     sku_count: int,
     models: Sequence[ModelSpec],
@@ -55,6 +74,7 @@ def _process_one_sku_model(
     *,
     run_id: str,
     mode: str,
+    sku_id: str,
     sku_path: Path,
     model: ModelSpec,
     prompt: str,
@@ -66,7 +86,6 @@ def _process_one_sku_model(
     uploaded_url: str | None,
     visible_badge: bool,
 ) -> dict[str, str]:
-    sku_id = sku_path.stem
     dest_path = output_dir / "images" / sku_id / f"{model.slug}.jpg"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     rel_dest = str(dest_path.relative_to(output_dir))
@@ -231,6 +250,7 @@ def run_batch(
     skus = discover_skus(input_dir, limit=limit)
     if not skus:
         raise FileNotFoundError(f"No SKU images found in {input_dir}")
+    sku_entries = assign_sku_ids(skus)
 
     mode = "live" if live else "dry-run"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -256,16 +276,17 @@ def run_batch(
         uploaded_urls: dict[str, str] = {}
         if live:
             assert active_client is not None
-            for sku in skus:
-                uploaded_urls[sku.stem] = active_client.upload_file(sku)
+            for sku_id, sku in sku_entries:
+                uploaded_urls[sku_id] = active_client.upload_file(sku)
 
-        jobs = [(sku, model) for sku in skus for model in selected_models]
+        jobs = [(sku_id, sku, model) for sku_id, sku in sku_entries for model in selected_models]
         with ThreadPoolExecutor(max_workers=rate_limits.max_concurrency) as pool:
             futures = [
                 pool.submit(
                     _process_one_sku_model,
                     run_id=run_id,
                     mode=mode,
+                    sku_id=sku_id,
                     sku_path=sku,
                     model=model,
                     prompt=prompt,
@@ -274,10 +295,10 @@ def run_batch(
                     logger=logger,
                     rate_limits=rate_limits,
                     client=active_client,
-                    uploaded_url=uploaded_urls.get(sku.stem),
+                    uploaded_url=uploaded_urls.get(sku_id),
                     visible_badge=visible_badge,
                 )
-                for sku, model in jobs
+                for sku_id, sku, model in jobs
             ]
             for fut in as_completed(futures):
                 fut.result()
@@ -290,8 +311,8 @@ def run_batch(
         "run_id": run_id,
         "mode": mode,
         "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "sku_count": len(skus),
-        "skus": [{"sku_id": p.stem, "filename": p.name} for p in skus],
+        "sku_count": len(sku_entries),
+        "skus": [{"sku_id": sku_id, "filename": p.name} for sku_id, p in sku_entries],
         "models": [
             {
                 "slug": m.slug,
