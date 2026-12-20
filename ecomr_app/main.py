@@ -21,10 +21,12 @@ from ai_studio_stage1.cost_log import usd_to_inr_and_paise
 
 from .auth import (
     can_access_drive_path,
+    check_login_rate_limit,
     clear_session_cookie,
     create_session,
     get_current_user,
     hash_password,
+    record_failed_login,
     require_admin,
     require_same_origin,
     require_user,
@@ -183,9 +185,12 @@ def create_app(
         password: str = Form(...),
     ) -> JSONResponse:
         clean_email = email.strip().lower()
+        client_ip = request.client.host if request.client else ""
         with session_factory() as db:
+            check_login_rate_limit(db, clean_email, client_ip)
             user = db.query(User).filter_by(email=clean_email).first()
             if user is None or not verify_password(password, user.password_hash):
+                record_failed_login(db, clean_email, client_ip)
                 raise HTTPException(status_code=401, detail="Invalid email or password")
             token = create_session(db, user)
             db.add(AuditLog(actor=user.email, action="user_login", detail=f"role={user.role}"))
@@ -234,9 +239,15 @@ def create_app(
     ) -> Response:
         require_same_origin(request)
         clean_email = email.strip().lower()
+        client_ip = request.client.host if request.client else ""
         with session_factory() as db:
+            try:
+                check_login_rate_limit(db, clean_email, client_ip)
+            except HTTPException as exc:
+                return RedirectResponse(url=f"/login?err={quote(str(exc.detail))}", status_code=303)
             user = db.query(User).filter_by(email=clean_email).first()
             if user is None or not verify_password(password, user.password_hash):
+                record_failed_login(db, clean_email, client_ip)
                 return RedirectResponse(url="/login?err=Invalid+email+or+password", status_code=303)
             token = create_session(db, user)
             db.add(AuditLog(actor=user.email, action="user_login", detail=f"role={user.role}"))
@@ -819,7 +830,6 @@ def create_app(
           <input type="password" name="password" required>
           <button class="btn" type="submit">Sign In</button>
         </form>
-        <p class="muted" style="margin-top:12px">Seeded accounts: <code>pilot@lensbazaar.com</code> (user) and <code>admin@ecomr.com</code> (admin).</p>
       </div>
       <div class="card">
         <h2 style="margin:0 0 8px;font-size:16px">Create Store Account</h2>

@@ -13,10 +13,12 @@ from urllib.parse import urlparse
 from fastapi import HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
-from .models import User, UserSession
+from .models import AuditLog, User, UserSession
 
 SESSION_COOKIE_NAME = "ecomr_session"
 SESSION_TTL_HOURS = 168  # 7 days
+LOGIN_WINDOW_MINUTES = 15
+MAX_FAILED_LOGINS = 10
 SCRYPT_N = 16384
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -150,3 +152,36 @@ def require_same_origin(request: Request) -> None:
     referer = request.headers.get("referer", "").strip()
     if referer and urlparse(referer).netloc.lower() != expected_host:
         raise HTTPException(status_code=403, detail="Cross-site request blocked")
+
+
+def check_login_rate_limit(db: Session, email: str, client_ip: str) -> None:
+    """Throttle repeated failed login attempts per email or IP using AuditLog."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=LOGIN_WINDOW_MINUTES)
+    email_failures = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.action == "login_failed",
+            AuditLog.actor == email,
+            AuditLog.created_at >= cutoff,
+        )
+        .count()
+    )
+    if email_failures >= MAX_FAILED_LOGINS:
+        raise HTTPException(status_code=429, detail="Too many failed login attempts. Try again in 15 minutes.")
+    if client_ip:
+        ip_failures = (
+            db.query(AuditLog)
+            .filter(
+                AuditLog.action == "login_failed",
+                AuditLog.detail == f"ip={client_ip}",
+                AuditLog.created_at >= cutoff,
+            )
+            .count()
+        )
+        if ip_failures >= MAX_FAILED_LOGINS * 3:
+            raise HTTPException(status_code=429, detail="Too many failed login attempts from this IP.")
+
+
+def record_failed_login(db: Session, email: str, client_ip: str) -> None:
+    db.add(AuditLog(actor=email, action="login_failed", detail=f"ip={client_ip}"))
+    db.commit()
