@@ -152,10 +152,11 @@ class WaveSpeedClient:
                 retryable=True,
             )
         if resp.status_code >= 400:
+            # Ambiguous 5xx responses may have already created a billable task; never auto-retry submit.
             raise WaveSpeedError(
                 f"Submit failed ({resp.status_code}): {resp.text[:300]}",
                 status_code=resp.status_code,
-                retryable=resp.status_code in (502, 503, 504),
+                retryable=False,
             )
         body = resp.json()
         task = body.get("data", body)
