@@ -84,23 +84,28 @@ def execute_ai_job(
         out_full.parent.mkdir(parents=True, exist_ok=True)
 
         last_err = ""
+        completed_task_id = ""
+        completed_output_url = ""
         for attempt_num in range(1, max_attempts + 1):
             t0 = time.monotonic()
-            task_id = ""
+            task_id = completed_task_id
             try:
                 if job.simulate_failure:
                     raise RuntimeError("Simulated provider failure (credit-release verification)")
 
                 if wavespeed_key and spec is not None:
                     with WaveSpeedClient(wavespeed_key, rate_limits=RateLimitConfig()) as client:
-                        uploaded_url = client.upload_file(input_full)
-                        task_id = client.submit_prediction(spec, image_url=uploaded_url, prompt=job.prompt)
-                        pred = client.poll_result(task_id)
-                        if not pred.output_urls:
-                            raise RuntimeError(f"Task {task_id} returned no outputs")
-                        raw_bytes = client.download_output(pred.output_urls[0])
+                        if not completed_output_url:
+                            uploaded_url = client.upload_file(input_full)
+                            task_id = client.submit_prediction(spec, image_url=uploaded_url, prompt=job.prompt)
+                            pred = client.poll_result(task_id)
+                            if not pred.output_urls:
+                                raise RuntimeError(f"Task {task_id} returned no outputs")
+                            completed_task_id = task_id
+                            completed_output_url = pred.output_urls[0]
+                        raw_bytes = client.download_output(completed_output_url)
                         final_bytes = apply_ai_label(
-                            raw_bytes, model_id=model.model_id, task_id=task_id, visible_badge=True
+                            raw_bytes, model_id=model.model_id, task_id=completed_task_id, visible_badge=True
                         )
                 else:
                     task_id = f"local-{job.id}-a{attempt_num}"
@@ -140,6 +145,12 @@ def execute_ai_job(
             except Exception as exc:
                 elapsed = Decimal(f"{time.monotonic() - t0:.3f}")
                 last_err = str(exc)[:500]
+                billed_on_final_download = bool(completed_output_url and attempt_num == max_attempts)
+                if billed_on_final_download:
+                    cost_usd = Decimal(str(model.unit_price_usd))
+                    cost_inr, cost_paise = usd_to_inr_and_paise(cost_usd, usd_inr_rate)
+                else:
+                    cost_usd, cost_inr, cost_paise = Decimal("0"), Decimal("0.00"), 0
                 db.add(
                     AIJobAttempt(
                         job_id=job.id,
@@ -148,9 +159,9 @@ def execute_ai_job(
                         model_id=model.model_id,
                         status="failed",
                         task_id=task_id,
-                        cost_usd=Decimal("0"),
-                        cost_inr=Decimal("0.00"),
-                        cost_paise=0,
+                        cost_usd=cost_usd,
+                        cost_inr=cost_inr,
+                        cost_paise=cost_paise,
                         elapsed_sec=elapsed,
                         error=last_err,
                     )
@@ -159,6 +170,12 @@ def execute_ai_job(
                 if job.simulate_failure:
                     break
 
+        if completed_output_url:
+            cost_usd = Decimal(str(model.unit_price_usd))
+            cost_inr, cost_paise = usd_to_inr_and_paise(cost_usd, usd_inr_rate)
+            job.cost_usd = cost_usd
+            job.cost_inr = cost_inr
+            job.cost_paise = cost_paise
         job.status = "failed"
         job.error = last_err
         job.completed_at = datetime.now(timezone.utc)
