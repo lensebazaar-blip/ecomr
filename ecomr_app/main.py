@@ -477,9 +477,38 @@ def create_app(
             if report is None:
                 raise HTTPException(status_code=404, detail="Report not found")
             report.status = status
-            db.add(AuditLog(actor="admin", action="abuse_triage", detail=f"report #{report_id} -> {status}"))
+            unpublished_job_id: int | None = None
+            if status == "taken_down" and report.target_type == "ai_output":
+                raw_target = report.target_id.strip()
+                job: AIJob | None = None
+                digits = raw_target.lower().removeprefix("job-").removeprefix("job#").removeprefix("#")
+                if digits.isdigit():
+                    job = db.get(AIJob, int(digits))
+                if job is None and raw_target:
+                    clean_rel = raw_target.removeprefix("/drive/").lstrip("/")
+                    job = db.query(AIJob).filter(AIJob.output_path == clean_rel).first()
+                if job is not None:
+                    if job.output_path:
+                        out_file = (drive_root / job.output_path).resolve()
+                        try:
+                            out_file.relative_to(drive_root)
+                            if out_file.is_file():
+                                out_file.unlink()
+                        except ValueError:
+                            pass
+                    job.output_path = ""
+                    job.status = "taken_down"
+                    unpublished_job_id = job.id
+            db.add(
+                AuditLog(
+                    actor="admin",
+                    action="abuse_triage",
+                    detail=f"report #{report_id} -> {status}"
+                    + (f" (unpublished job #{unpublished_job_id})" if unpublished_job_id else ""),
+                )
+            )
             db.commit()
-            return {"status": report.status, "report_id": report.id}
+            return {"status": report.status, "report_id": report.id, "unpublished_job_id": unpublished_job_id}
 
     @app.post("/ui/admin/abuse-reports/{report_id}")
     def ui_resolve_abuse_report(report_id: int, status: str = Form(...)) -> RedirectResponse:
