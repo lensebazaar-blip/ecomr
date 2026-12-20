@@ -233,7 +233,7 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
 
     rep = tc.post(
         "/api/compliance/abuse-report",
-        data={"reporter_email": "buyer@example.com", "target_id": f"job-{job_id}", "reason": "Counterfeit"},
+        data={"reporter_email": "buyer@example.com", "target_id": f"job:{job_id}", "reason": "Counterfeit"},
     )
     report_id = rep.json()["report_id"]
     td = tc.post(f"/api/admin/abuse-reports/{report_id}", data={"status": "taken_down"})

@@ -516,7 +516,13 @@ def create_app(
             if status == "taken_down" and report.target_type == "ai_output":
                 raw_target = report.target_id.strip()
                 job: AIJob | None = None
-                digits = raw_target.lower().removeprefix("job-").removeprefix("job#").removeprefix("#")
+                digits = (
+                    raw_target.lower()
+                    .removeprefix("job:")
+                    .removeprefix("job-")
+                    .removeprefix("job#")
+                    .removeprefix("#")
+                )
                 if digits.isdigit():
                     job = db.get(AIJob, int(digits))
                 if job is None and raw_target:
