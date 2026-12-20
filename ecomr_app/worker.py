@@ -118,6 +118,17 @@ def execute_ai_job(
 
                 db.refresh(job)
                 if job.status == "taken_down":
+                    billed = Decimal("0.00")
+                    if completed_output_url:
+                        billed, _ = usd_to_inr_and_paise(Decimal(str(model.unit_price_usd)), usd_inr_rate)
+                    release_reserved_credits(
+                        db,
+                        user_id=job.user_id,
+                        job_id=job.id,
+                        credits=job.credits_reserved,
+                        reason="Job taken down during execution",
+                        billed_cost_inr=billed,
+                    )
                     return
                 out_full.write_bytes(final_bytes)
                 elapsed = Decimal(f"{time.monotonic() - t0:.3f}")
