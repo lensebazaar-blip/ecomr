@@ -35,6 +35,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       ECOMR_STORAGE_DIR: /data/drive
       WAVESPEED_API_KEY: ${WAVESPEED_API_KEY:-}
+      ECOMR_ALLOW_TEST_TOPUPS: ${ECOMR_ALLOW_TEST_TOPUPS:-}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
