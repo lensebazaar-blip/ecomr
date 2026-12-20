@@ -46,6 +46,9 @@ from .seed import get_setting, get_setting_decimal, get_setting_int, seed_defaul
 from .selfie_cleanup import purge_expired_selfies
 from .worker import enqueue_ai_job
 
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB cap per upload
+UPLOAD_CHUNK_BYTES = 64 * 1024
+
 EDITABLE_SETTING_KEYS = (
     "usd_inr_rate",
     "margin_floor_multiplier",
@@ -228,11 +231,26 @@ def create_app(
             input_full.parent.mkdir(parents=True, exist_ok=True)
 
             if upload is not None and upload.filename:
-                content = await upload.read()
-                if not content:
+                total = 0
+                with input_full.open("wb") as fh:
+                    while True:
+                        chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UPLOAD_BYTES:
+                            fh.close()
+                            input_full.unlink(missing_ok=True)
+                            db.rollback()
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Uploaded file exceeds maximum size of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB",
+                            )
+                        fh.write(chunk)
+                if total == 0:
+                    input_full.unlink(missing_ok=True)
                     db.rollback()
                     raise HTTPException(status_code=400, detail="Uploaded file is empty")
-                input_full.write_bytes(content)
             elif sample_sku:
                 src = (DEFAULT_INPUT_DIR / Path(sample_sku).name).resolve()
                 if not src.is_file() or src.parent != DEFAULT_INPUT_DIR.resolve():
