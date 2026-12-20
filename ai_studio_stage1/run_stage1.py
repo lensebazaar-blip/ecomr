@@ -105,10 +105,52 @@ def _process_one_sku_model(
         try:
             task_id = client.submit_prediction(model, image_url=uploaded_url, prompt=prompt)
             pred = client.poll_result(task_id)
+        except Exception as exc:
+            elapsed = time.monotonic() - t0
+            retryable = isinstance(exc, WaveSpeedError) and exc.retryable
+            last_row = logger.log(
+                CallRecord(
+                    run_id=run_id,
+                    mode="live",
+                    sku_id=sku_id,
+                    source_file=sku_path.name,
+                    provider=model.provider,
+                    model_slug=model.slug,
+                    model_id=model.model_id,
+                    attempt=attempt,
+                    status="failed",
+                    units=0,
+                    cost_usd=Decimal("0"),
+                    usd_inr_rate=usd_inr_rate,
+                    elapsed_sec=elapsed,
+                    task_id=task_id,
+                    error=str(exc)[:500],
+                )
+            )
+            if not retryable or attempt >= rate_limits.max_retries:
+                break
+            time.sleep(min(2.0 ** attempt, 10.0))
+            continue
+
+        # Prediction completed and is billed by WaveSpeed; never re-submit on download error.
+        try:
             if not pred.output_urls:
                 raise WaveSpeedError(f"Task {task_id} completed with no output URLs", retryable=False)
 
-            raw_bytes = client.download_output(pred.output_urls[0])
+            raw_bytes: bytes | None = None
+            last_dl_err: Exception | None = None
+            for dl_attempt in range(1, 4):
+                try:
+                    raw_bytes = client.download_output(pred.output_urls[0])
+                    break
+                except Exception as dl_exc:
+                    last_dl_err = dl_exc
+                    dl_retryable = isinstance(dl_exc, WaveSpeedError) and dl_exc.retryable
+                    if not dl_retryable or dl_attempt >= 3:
+                        raise
+                    time.sleep(min(2.0 ** dl_attempt, 8.0))
+            assert raw_bytes is not None
+
             labelled_bytes = apply_ai_label(
                 raw_bytes,
                 model_id=model.model_id,
@@ -137,12 +179,9 @@ def _process_one_sku_model(
                     local_output_path=rel_dest,
                 )
             )
-        except Exception as exc:
+        except Exception as dl_exc:
             elapsed = time.monotonic() - t0
-            retryable = isinstance(exc, WaveSpeedError) and exc.retryable
-            # Failed attempts before billing do not charge units; if task_id was created we log $0.00
-            # and record task_id so reconciliation against WaveSpeed billing history is transparent.
-            last_row = logger.log(
+            return logger.log(
                 CallRecord(
                     run_id=run_id,
                     mode="live",
@@ -152,18 +191,16 @@ def _process_one_sku_model(
                     model_slug=model.slug,
                     model_id=model.model_id,
                     attempt=attempt,
-                    status="failed",
+                    status="download_failed",
                     units=0,
-                    cost_usd=Decimal("0"),
+                    cost_usd=model.unit_price_usd,
                     usd_inr_rate=usd_inr_rate,
                     elapsed_sec=elapsed,
+                    inference_ms=pred.inference_ms,
                     task_id=task_id,
-                    error=str(exc)[:500],
+                    error=str(dl_exc)[:500],
                 )
             )
-            if not retryable or attempt >= rate_limits.max_retries:
-                break
-            time.sleep(min(2.0 ** attempt, 10.0))
 
     return last_row
 
