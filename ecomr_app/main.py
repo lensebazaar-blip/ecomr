@@ -76,6 +76,7 @@ def create_app(
 
     with session_factory() as db:
         seed_defaults(db)
+        purge_expired_selfies(db, storage_dir=drive_root)
 
     app = FastAPI(title="Ecomr — Phase 2 AI Studio & Compliance")
     app.state.session_factory = session_factory
@@ -110,6 +111,8 @@ def create_app(
             target.relative_to(drive_root)
         except ValueError as exc:
             raise HTTPException(status_code=403, detail="Invalid drive path") from exc
+        with session_factory() as db:
+            purge_expired_selfies(db, storage_dir=drive_root)
         if not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(target)
@@ -499,6 +502,7 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def studio_home(msg: str = "", err: str = "") -> HTMLResponse:
         with session_factory() as db:
+            purge_expired_selfies(db, storage_dir=drive_root)
             user = _get_demo_user(db)
             balance = get_credit_balance(db, user.id)
             monthly_inr = get_monthly_spend_inr(db, user.id)
