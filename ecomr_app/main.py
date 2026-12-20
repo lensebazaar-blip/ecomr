@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import shutil
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -130,6 +131,11 @@ def create_app(
     def api_topup_test(
         pack_id: str = Form(default="pack_starter"),
     ) -> dict[str, Any]:
+        if os.environ.get("WAVESPEED_API_KEY", "").strip() and os.environ.get("ECOMR_ALLOW_TEST_TOPUPS", "").lower() != "true":
+            raise HTTPException(
+                status_code=403,
+                detail="Test credit top-ups are disabled when WAVESPEED_API_KEY is configured (set ECOMR_ALLOW_TEST_TOPUPS=true to override).",
+            )
         with session_factory() as db:
             user = _get_demo_user(db)
             packs = json.loads(get_setting(db, "credit_packs_json"))
@@ -152,8 +158,11 @@ def create_app(
 
     @app.post("/ui/topup-test")
     def ui_topup_test(pack_id: str = Form(default="pack_starter")) -> RedirectResponse:
-        api_topup_test(pack_id=pack_id)
-        return RedirectResponse(url="/?msg=Test+payment+credits+added", status_code=303)
+        try:
+            api_topup_test(pack_id=pack_id)
+            return RedirectResponse(url="/?msg=Test+payment+credits+added", status_code=303)
+        except HTTPException as exc:
+            return RedirectResponse(url=f"/?err={quote(str(exc.detail))}", status_code=303)
 
     @app.post("/ui/trial")
     def ui_claim_trial(request: Request) -> RedirectResponse:
