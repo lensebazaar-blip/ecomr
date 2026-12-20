@@ -282,12 +282,12 @@ def create_app(
     def serve_drive_file(rel_path: str, request: Request) -> FileResponse:
         target = (drive_root / rel_path).resolve()
         try:
-            target.relative_to(drive_root)
+            canonical_rel = target.relative_to(drive_root).as_posix()
         except ValueError as exc:
             raise HTTPException(status_code=403, detail="Invalid drive path") from exc
         with session_factory() as db:
             user = require_user(db, request)
-            if not can_access_drive_path(user, rel_path):
+            if not can_access_drive_path(user, canonical_rel):
                 raise HTTPException(status_code=403, detail="Access denied")
             purge_expired_selfies(db, storage_dir=drive_root)
         if not target.is_file():
