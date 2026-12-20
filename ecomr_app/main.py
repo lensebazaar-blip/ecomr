@@ -26,6 +26,7 @@ from .auth import (
     get_current_user,
     hash_password,
     require_admin,
+    require_same_origin,
     require_user,
     revoke_session,
     set_session_cookie,
@@ -231,6 +232,7 @@ def create_app(
         email: str = Form(...),
         password: str = Form(...),
     ) -> Response:
+        require_same_origin(request)
         clean_email = email.strip().lower()
         with session_factory() as db:
             user = db.query(User).filter_by(email=clean_email).first()
@@ -252,6 +254,7 @@ def create_app(
         password: str = Form(...),
         full_name: str = Form(default=""),
     ) -> Response:
+        require_same_origin(request)
         try:
             api_resp = api_signup(request=request, email=email, phone=phone, password=password, full_name=full_name)
         except HTTPException as exc:
@@ -263,6 +266,7 @@ def create_app(
 
     @app.post("/ui/logout")
     def ui_logout(request: Request) -> RedirectResponse:
+        require_same_origin(request)
         with session_factory() as db:
             revoke_session(db, request)
         resp = RedirectResponse(url="/login?msg=Signed+out", status_code=303)

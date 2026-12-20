@@ -8,6 +8,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
+from urllib.parse import urlparse
 
 from fastapi import HTTPException, Request, Response
 from sqlalchemy.orm import Session
@@ -136,3 +137,16 @@ def can_access_drive_path(user: User, rel_path: str) -> bool:
         return True
     parts = PurePosixPath(rel_path.lstrip("/")).parts
     return len(parts) >= 2 and parts[0] == "users" and parts[1] == str(user.id)
+
+
+def require_same_origin(request: Request) -> None:
+    """Block cross-site browser form POSTs (login/signup/logout CSRF)."""
+    expected_host = (request.headers.get("host") or request.url.netloc or "").lower()
+    origin = request.headers.get("origin", "").strip()
+    if origin:
+        if urlparse(origin).netloc.lower() != expected_host:
+            raise HTTPException(status_code=403, detail="Cross-site request blocked")
+        return
+    referer = request.headers.get("referer", "").strip()
+    if referer and urlparse(referer).netloc.lower() != expected_host:
+        raise HTTPException(status_code=403, detail="Cross-site request blocked")
