@@ -6,6 +6,7 @@ import html
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
@@ -114,10 +115,11 @@ def create_app(output_root: Path = DEFAULT_OUTPUT_DIR) -> FastAPI:
         )
 
         sku_rows_html = ""
+        run_q = quote(selected_run, safe="")
         for sku in skus:
             sid = sku["sku_id"]
             fname = sku["filename"]
-            orig_url = f"/runs/{selected_run}/files/originals/{fname}"
+            orig_url = f"/runs/{run_q}/files/originals/{quote(fname, safe='')}"
             cells = [
                 f"<td><div class='sku-tag'>{html.escape(sid)}</div>"
                 f"<img src='{html.escape(orig_url)}' alt='{html.escape(sid)} original' loading='lazy'></td>"
@@ -125,7 +127,7 @@ def create_app(output_root: Path = DEFAULT_OUTPUT_DIR) -> FastAPI:
             for m in models:
                 rel = f"images/{sid}/{m['slug']}.jpg"
                 if (run_dir / rel).is_file():
-                    img_url = f"/runs/{selected_run}/files/{rel}"
+                    img_url = f"/runs/{run_q}/files/{quote(rel, safe='/')}"
                     cells.append(
                         f"<td><img src='{html.escape(img_url)}' alt='{html.escape(sid)} {html.escape(m['slug'])}' loading='lazy'></td>"
                     )
