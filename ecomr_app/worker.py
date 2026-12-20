@@ -60,6 +60,11 @@ def execute_ai_job(
         job = db.get(AIJob, job_id)
         if job is None:
             return
+        if job.status == "taken_down":
+            release_reserved_credits(
+                db, user_id=job.user_id, job_id=job.id, credits=job.credits_reserved, reason="Job taken down before execution"
+            )
+            return
         model = db.get(AIModel, job.model_slug)
         if model is None:
             job.status = "failed"
@@ -111,6 +116,9 @@ def execute_ai_job(
                     task_id = f"local-{job.id}-a{attempt_num}"
                     final_bytes = make_dry_run_preview(input_full, model.slug, model.model_id)
 
+                db.refresh(job)
+                if job.status == "taken_down":
+                    return
                 out_full.write_bytes(final_bytes)
                 elapsed = Decimal(f"{time.monotonic() - t0:.3f}")
                 cost_usd = Decimal(str(model.unit_price_usd))
