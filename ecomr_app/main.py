@@ -49,6 +49,19 @@ from .worker import enqueue_ai_job
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB cap per upload
 UPLOAD_CHUNK_BYTES = 64 * 1024
 
+DECIMAL_SETTING_KEYS = {
+    "usd_inr_rate",
+    "margin_floor_multiplier",
+    "daily_trial_budget_inr",
+    "plan_free_cap_inr",
+    "plan_plus_cap_inr",
+    "plan_business_cap_inr",
+}
+INT_SETTING_KEYS = {
+    "trial_credits",
+    "assistant_spend_cap_credits",
+}
+
 EDITABLE_SETTING_KEYS = (
     "usd_inr_rate",
     "margin_floor_multiplier",
@@ -452,21 +465,43 @@ def create_app(
     ) -> dict[str, Any]:
         if key not in EDITABLE_SETTING_KEYS:
             raise HTTPException(status_code=400, detail=f"Setting '{key}' is not editable")
+        clean_value = value.strip()
+        if not clean_value:
+            raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be empty")
+        if key in DECIMAL_SETTING_KEYS:
+            try:
+                parsed_dec = Decimal(clean_value)
+            except InvalidOperation as exc:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a valid decimal number") from exc
+            if not parsed_dec.is_finite() or parsed_dec <= 0:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a positive number")
+            clean_value = str(parsed_dec)
+        elif key in INT_SETTING_KEYS:
+            try:
+                parsed_int = int(clean_value)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' must be a whole integer") from exc
+            if parsed_int < 0:
+                raise HTTPException(status_code=400, detail=f"Setting '{key}' cannot be negative")
+            clean_value = str(parsed_int)
         with session_factory() as db:
             row = db.get(StudioSetting, key)
             if row is None:
-                db.add(StudioSetting(key=key, value=value.strip()))
+                db.add(StudioSetting(key=key, value=clean_value))
             else:
-                row.value = value.strip()
+                row.value = clean_value
                 row.updated_at = datetime.now(timezone.utc)
-            db.add(AuditLog(actor="admin", action="setting_update", detail=f"{key}={value.strip()}"))
+            db.add(AuditLog(actor="admin", action="setting_update", detail=f"{key}={clean_value}"))
             db.commit()
-            return {"status": "ok", "key": key, "value": value.strip()}
+            return {"status": "ok", "key": key, "value": clean_value}
 
     @app.post("/ui/admin/settings")
     def ui_update_settings(key: str = Form(...), value: str = Form(...)) -> RedirectResponse:
-        api_update_settings(key=key, value=value)
-        return RedirectResponse(url="/admin?msg=Setting+updated", status_code=303)
+        try:
+            api_update_settings(key=key, value=value)
+            return RedirectResponse(url="/admin?msg=Setting+updated", status_code=303)
+        except HTTPException as exc:
+            return RedirectResponse(url=f"/admin?err={quote(str(exc.detail))}", status_code=303)
 
     @app.post("/api/admin/abuse-reports/{report_id}")
     def api_resolve_abuse_report(report_id: int, status: str = Form(...)) -> dict[str, Any]:
