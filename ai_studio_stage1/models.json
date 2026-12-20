@@ -1,0 +1,58 @@
+{
+  "usd_inr_default": "85.00",
+  "models": [
+    {
+      "slug": "flux-kontext-dev",
+      "provider": "wavespeed",
+      "model_id": "wavespeed-ai/flux-kontext-dev",
+      "display_name": "FLUX.1 Kontext Dev",
+      "docs_url": "https://wavespeed.ai/docs/docs-api/wavespeed-ai/flux-kontext-dev",
+      "unit_price_usd": "0.025",
+      "unit_type": "image",
+      "image_field": "image",
+      "default_params": {
+        "num_inference_steps": 28,
+        "guidance_scale": 2.5,
+        "num_images": 1,
+        "output_format": "jpeg"
+      },
+      "licence": "FLUX.1 [dev] weights — confirm commercial API terms in WaveSpeed agreement before paid launch",
+      "commercial_use_allowed": true,
+      "notes": "Cheapest instruction-based image editing model ($0.025/image). Good baseline for white-background studio cleanup."
+    },
+    {
+      "slug": "qwen-image-2.1-edit",
+      "provider": "wavespeed",
+      "model_id": "wavespeed-ai/qwen-image-2.1/edit",
+      "display_name": "Qwen Image 2.1 Edit (1K)",
+      "docs_url": "https://wavespeed.ai/docs/docs-api/wavespeed-ai/qwen-image-2.1/edit",
+      "unit_price_usd": "0.030",
+      "unit_type": "image",
+      "image_field": "images_list",
+      "default_params": {
+        "resolution": "1k",
+        "output_format": "jpeg",
+        "aspect_ratio": "1:1"
+      },
+      "licence": "Qwen Image 2.1 via WaveSpeedAI — confirm commercial terms in WaveSpeed agreement before paid launch",
+      "commercial_use_allowed": true,
+      "notes": "Reference-guided editor ($0.030/image at 1K for 1 input image). Supports multi-reference and transparent PNG."
+    },
+    {
+      "slug": "flux-kontext-max",
+      "provider": "wavespeed",
+      "model_id": "wavespeed-ai/flux-kontext-max",
+      "display_name": "FLUX.1 Kontext Max",
+      "docs_url": "https://wavespeed.ai/docs/docs-api/wavespeed-ai/flux-kontext-max",
+      "unit_price_usd": "0.080",
+      "unit_type": "image",
+      "image_field": "image",
+      "default_params": {
+        "aspect_ratio": "1:1"
+      },
+      "licence": "FLUX.1 [max] commercial API via WaveSpeedAI",
+      "commercial_use_allowed": true,
+      "notes": "Premium high-fidelity product & packaging text preservation ($0.080/image). Use as quality benchmark."
+    }
+  ]
+}
