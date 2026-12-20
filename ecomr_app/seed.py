@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ai_studio_stage1.config import DEFAULT_STUDIO_PROMPT, load_models
 
-from .auth import hash_password
+from .auth import hash_password, verify_password
 from .models import AIModel, PolicyAcceptance, SavedPrompt, StudioSetting, User
 
 DEFAULT_DEMO_PASSWORD = "pilot-dev-pass"
@@ -88,11 +88,16 @@ def seed_defaults(db: Session) -> None:
             ]
         )
 
-    demo_password = os.environ.get("ECOMR_DEMO_USER_PASSWORD", "").strip() or DEFAULT_DEMO_PASSWORD
-    admin_password = os.environ.get("ECOMR_ADMIN_PASSWORD", "").strip() or DEFAULT_ADMIN_PASSWORD
+    is_local_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
+    allow_default_dev_pw = is_local_sqlite or os.environ.get("ECOMR_SEED_DEV_PASSWORDS", "").lower() == "true"
+
+    env_demo_pw = os.environ.get("ECOMR_DEMO_USER_PASSWORD", "").strip()
+    env_admin_pw = os.environ.get("ECOMR_ADMIN_PASSWORD", "").strip()
+    demo_password = env_demo_pw or (DEFAULT_DEMO_PASSWORD if allow_default_dev_pw else "")
+    admin_password = env_admin_pw or (DEFAULT_ADMIN_PASSWORD if allow_default_dev_pw else "")
 
     demo_user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
-    if demo_user is None:
+    if demo_user is None and demo_password:
         demo_user = User(
             email="pilot@lensbazaar.com",
             phone="+919999000001",
@@ -114,11 +119,14 @@ def seed_defaults(db: Session) -> None:
                     ip_address="127.0.0.1",
                 )
             )
-    elif not demo_user.password_hash:
-        demo_user.password_hash = hash_password(demo_password)
+    elif demo_user is not None and (
+        (env_demo_pw and not verify_password(env_demo_pw, demo_user.password_hash))
+        or (not demo_user.password_hash and demo_password)
+    ):
+        demo_user.password_hash = hash_password(env_demo_pw or demo_password)
 
     admin_user = db.query(User).filter_by(email="admin@ecomr.com").first()
-    if admin_user is None:
+    if admin_user is None and admin_password:
         admin_user = User(
             email="admin@ecomr.com",
             phone="+919999000000",
@@ -140,8 +148,11 @@ def seed_defaults(db: Session) -> None:
                     ip_address="127.0.0.1",
                 )
             )
-    elif not admin_user.password_hash:
-        admin_user.password_hash = hash_password(admin_password)
+    elif admin_user is not None and (
+        (env_admin_pw and not verify_password(env_admin_pw, admin_user.password_hash))
+        or (not admin_user.password_hash and admin_password)
+    ):
+        admin_user.password_hash = hash_password(env_admin_pw or admin_password)
 
     db.commit()
 
