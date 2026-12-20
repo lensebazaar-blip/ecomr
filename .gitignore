@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+ai_studio_stage1/outputs/
+ai_studio_stage1/sample_skus/*.jpg
+ai_studio_stage1/sample_skus/*.jpeg
+ai_studio_stage1/sample_skus/*.png
+ai_studio_stage1/sample_skus/*.webp
