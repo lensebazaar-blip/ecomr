@@ -318,9 +318,9 @@ def test_auth_rbac_and_cross_user_drive_isolation(tmp_path: Path) -> None:
     assert user_a.post("/api/admin/settings", data={"key": "usd_inr_rate", "value": "90"}).status_code == 403
     assert user_a.post("/api/admin/purge-selfies").status_code == 403
 
-    # User B signs up as a separate tenant -> cannot read User A's Drive file or job (403)
+    # Signup without accepting policies is rejected (400)
     user_b = TestClient(app)
-    signup_b = user_b.post(
+    no_policy = user_b.post(
         "/api/auth/signup",
         data={
             "email": "storeb@example.com",
@@ -329,9 +329,68 @@ def test_auth_rbac_and_cross_user_drive_isolation(tmp_path: Path) -> None:
             "full_name": "Store B",
         },
     )
+    assert no_policy.status_code == 400
+
+    # User B signs up as a separate tenant -> cannot read User A's Drive file or job (403)
+    signup_b = user_b.post(
+        "/api/auth/signup",
+        data={
+            "email": "storeb@example.com",
+            "phone": "+919999000002",
+            "password": "storeb-password",
+            "full_name": "Store B",
+            "accept_policies": "true",
+        },
+    )
     assert signup_b.status_code == 201
+    user_b_id = signup_b.json()["user"]["id"]
     assert user_b.get(out_a).status_code == 403
     assert user_b.get(f"/api/studio/jobs/{job_a_id}").status_code == 403
+
+    # Canonical path traversal (users/<B>/../1/...) is blocked with 403
+    traversed = f"/drive/users/{user_b_id}/../{out_a.removeprefix('/drive/users/')}"
+    assert user_b.get(traversed).status_code == 403
+
+    # Free-plan User B is blocked from premium model in /api/assistant/plan
+    plan_premium = user_b.post(
+        "/api/assistant/plan",
+        data={"model_slug": "flux-kontext-max", "item_count": "1"},
+    )
+    assert plan_premium.status_code == 200
+    assert plan_premium.json()["plan_allowed"] is False
+    assert plan_premium.json()["can_proceed"] is False
+
+    # Browser /ui/signup works end-to-end (no 500 on FormInfo) and blocks cross-site Origin
+    browser_tc = TestClient(app)
+    csrf_res = browser_tc.post(
+        "/ui/login",
+        data={"email": "pilot@lensbazaar.com", "password": "pilot-dev-pass"},
+        headers={"Origin": "https://evil.example"},
+        follow_redirects=False,
+    )
+    assert csrf_res.status_code == 403
+
+    ui_signup_res = browser_tc.post(
+        "/ui/signup",
+        data={
+            "email": "storec@example.com",
+            "phone": "+919999000003",
+            "password": "storec-password",
+            "full_name": "Store C",
+            "accept_policies": "true",
+        },
+        follow_redirects=False,
+    )
+    assert ui_signup_res.status_code == 303
+    assert ui_signup_res.headers["location"].startswith("/?msg=Account+created")
+
+    # Repeated failed logins are throttled with 429
+    brute_tc = TestClient(app)
+    for _ in range(10):
+        r_fail = brute_tc.post("/api/auth/login", data={"email": "storec@example.com", "password": "wrong-password"})
+        assert r_fail.status_code == 401
+    r_throttled = brute_tc.post("/api/auth/login", data={"email": "storec@example.com", "password": "wrong-password"})
+    assert r_throttled.status_code == 429
 
     # Admin can access /admin and inspect User A's job/file for moderation
     admin_tc = TestClient(app)
