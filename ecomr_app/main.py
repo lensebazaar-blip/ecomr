@@ -267,7 +267,14 @@ def create_app(
     ) -> Response:
         require_same_origin(request)
         try:
-            api_resp = api_signup(request=request, email=email, phone=phone, password=password, full_name=full_name)
+            api_resp = api_signup(
+                request=request,
+                email=email,
+                phone=phone,
+                password=password,
+                full_name=full_name,
+                device_id="",
+            )
         except HTTPException as exc:
             return RedirectResponse(url=f"/login?err={quote(str(exc.detail))}", status_code=303)
         payload = json.loads(api_resp.body.decode("utf-8"))
