@@ -126,6 +126,7 @@ def create_app(
         password: str = Form(...),
         full_name: str = Form(default=""),
         device_id: str = Form(default=""),
+        accept_policies: bool = Form(default=False),
     ) -> JSONResponse:
         clean_email = email.strip().lower()
         clean_phone = phone.strip()
@@ -133,6 +134,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="Valid email is required")
         if not clean_phone:
             raise HTTPException(status_code=400, detail="Phone number is required")
+        if not accept_policies:
+            raise HTTPException(
+                status_code=400,
+                detail="You must accept the Terms, Privacy Policy, Acceptable Use Policy, and DPA to create an account",
+            )
         try:
             pw_hash = hash_password(password)
         except ValueError as exc:
@@ -264,6 +270,7 @@ def create_app(
         phone: str = Form(...),
         password: str = Form(...),
         full_name: str = Form(default=""),
+        accept_policies: bool = Form(default=False),
     ) -> Response:
         require_same_origin(request)
         try:
@@ -274,6 +281,7 @@ def create_app(
                 password=password,
                 full_name=full_name,
                 device_id="",
+                accept_policies=accept_policies,
             )
         except HTTPException as exc:
             return RedirectResponse(url=f"/login?err={quote(str(exc.detail))}", status_code=303)
@@ -832,7 +840,7 @@ def create_app(
         <h2 style="margin:0 0 8px;font-size:16px">Sign In</h2>
         <form method="post" action="/ui/login">
           <label>Email</label>
-          <input type="email" name="email" placeholder="pilot@lensbazaar.com" required>
+          <input type="email" name="email" placeholder="you@store.com" required>
           <label>Password</label>
           <input type="password" name="password" required>
           <button class="btn" type="submit">Sign In</button>
@@ -849,6 +857,10 @@ def create_app(
           <input type="text" name="phone" placeholder="+919876543210" required>
           <label>Password (min 8 chars)</label>
           <input type="password" name="password" minlength="8" required>
+          <label style="display:flex;gap:8px;align-items:flex-start;margin:10px 0 12px;font-weight:normal">
+            <input type="checkbox" name="accept_policies" value="true" required style="width:auto;margin-top:3px">
+            <span>I accept the Ecomr Terms of Service, Privacy Policy, Acceptable Use Policy, and Data Processing Addendum (v2026-12-v1).</span>
+          </label>
           <button class="btn" type="submit">Create Account</button>
         </form>
       </div>
