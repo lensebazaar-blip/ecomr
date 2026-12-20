@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 from decimal import Decimal
 from sqlalchemy.orm import Session
 
 from ai_studio_stage1.config import DEFAULT_STUDIO_PROMPT, load_models
 
+from .auth import hash_password
 from .models import AIModel, PolicyAcceptance, SavedPrompt, StudioSetting, User
+
+DEFAULT_DEMO_PASSWORD = "pilot-dev-pass"
+DEFAULT_ADMIN_PASSWORD = "admin-dev-pass"
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "usd_inr_rate": "85.00",
@@ -83,6 +88,9 @@ def seed_defaults(db: Session) -> None:
             ]
         )
 
+    demo_password = os.environ.get("ECOMR_DEMO_USER_PASSWORD", "").strip() or DEFAULT_DEMO_PASSWORD
+    admin_password = os.environ.get("ECOMR_ADMIN_PASSWORD", "").strip() or DEFAULT_ADMIN_PASSWORD
+
     demo_user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
     if demo_user is None:
         demo_user = User(
@@ -90,6 +98,8 @@ def seed_defaults(db: Session) -> None:
             phone="+919999000001",
             device_id="demo-device-001",
             full_name="LensBazaar Pilot Store",
+            role="user",
+            password_hash=hash_password(demo_password),
             plan_tier="plus",
             trial_granted=False,
         )
@@ -104,6 +114,34 @@ def seed_defaults(db: Session) -> None:
                     ip_address="127.0.0.1",
                 )
             )
+    elif not demo_user.password_hash:
+        demo_user.password_hash = hash_password(demo_password)
+
+    admin_user = db.query(User).filter_by(email="admin@ecomr.com").first()
+    if admin_user is None:
+        admin_user = User(
+            email="admin@ecomr.com",
+            phone="+919999000000",
+            device_id="admin-device-001",
+            full_name="Ecomr Platform Admin",
+            role="admin",
+            password_hash=hash_password(admin_password),
+            plan_tier="business",
+            trial_granted=True,
+        )
+        db.add(admin_user)
+        db.flush()
+        for doc_type in ("terms", "privacy", "aup", "dpa"):
+            db.add(
+                PolicyAcceptance(
+                    user_id=admin_user.id,
+                    doc_type=doc_type,
+                    version="2026-12-v1",
+                    ip_address="127.0.0.1",
+                )
+            )
+    elif not admin_user.password_hash:
+        admin_user.password_hash = hash_password(admin_password)
 
     db.commit()
 

@@ -23,11 +23,18 @@ def _sample_jpg_bytes() -> bytes:
     return buf.getvalue()
 
 
-def _make_client(tmp_path: Path) -> tuple[TestClient, Path]:
+def _make_client(tmp_path: Path, *, login_as: str | None = "user") -> tuple[TestClient, Path]:
     db_url = f"sqlite:///{tmp_path / 'test_ecomr.db'}"
     drive = tmp_path / "drive"
     app = create_app(database_url=db_url, storage_dir=drive)
-    return TestClient(app), drive
+    tc = TestClient(app)
+    if login_as == "user":
+        r = tc.post("/api/auth/login", data={"email": "pilot@lensbazaar.com", "password": "pilot-dev-pass"})
+        assert r.status_code == 200
+    elif login_as == "admin":
+        r = tc.post("/api/auth/login", data={"email": "admin@ecomr.com", "password": "admin-dev-pass"})
+        assert r.status_code == 200
+    return tc, drive
 
 
 def test_phase2_topup_generate_and_failed_job_refund(tmp_path: Path) -> None:
@@ -172,7 +179,7 @@ def test_trial_abuse_controls_and_assistant_cap(tmp_path: Path) -> None:
 
 
 def test_admin_panel_settings_and_abuse_takedown_queue(tmp_path: Path) -> None:
-    tc, _ = _make_client(tmp_path)
+    tc, _ = _make_client(tmp_path, login_as="admin")
 
     # Policy acceptance recorded
     acc = tc.post("/api/compliance/accept-policy", data={"doc_type": "dpa", "version": "2026-12-v2"})
@@ -201,7 +208,7 @@ def test_admin_panel_settings_and_abuse_takedown_queue(tmp_path: Path) -> None:
 
 
 def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
-    tc, _ = _make_client(tmp_path)
+    tc, _ = _make_client(tmp_path, login_as="admin")
 
     # 1. Invalid numeric setting rejected and panels remain healthy
     bad_rate = tc.post("/api/admin/settings", data={"key": "usd_inr_rate", "value": "85,00"})
@@ -215,9 +222,13 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
     assert blocked_topup.status_code == 403
     monkeypatch.delenv("WAVESPEED_API_KEY")
 
-    # 3. Normal top-up + job -> takedown unpublishes output file
-    assert tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"}).status_code == 200
-    job_res = tc.post(
+    # Switch to pilot user for Studio jobs
+    user_tc = TestClient(tc.app)
+    assert user_tc.post("/api/auth/login", data={"email": "pilot@lensbazaar.com", "password": "pilot-dev-pass"}).status_code == 200
+
+    # 3. Normal top-up + job -> admin takedown unpublishes output file
+    assert user_tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"}).status_code == 200
+    job_res = user_tc.post(
         "/api/studio/jobs",
         data={
             "model_slug": "flux-kontext-dev",
@@ -228,10 +239,10 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
     )
     assert job_res.status_code == 200
     job_id = job_res.json()["job_id"]
-    out_url = tc.get(f"/api/studio/jobs/{job_id}").json()["output_url"]
-    assert tc.get(out_url).status_code == 200
+    out_url = user_tc.get(f"/api/studio/jobs/{job_id}").json()["output_url"]
+    assert user_tc.get(out_url).status_code == 200
 
-    rep = tc.post(
+    rep = user_tc.post(
         "/api/compliance/abuse-report",
         data={"reporter_email": "buyer@example.com", "target_id": f"job:{job_id}", "reason": "Counterfeit"},
     )
@@ -239,10 +250,10 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
     td = tc.post(f"/api/admin/abuse-reports/{report_id}", data={"status": "taken_down"})
     assert td.status_code == 200
     assert td.json()["unpublished_job_id"] == job_id
-    assert tc.get(out_url).status_code == 404
+    assert user_tc.get(out_url).status_code == 404
 
     # 4. Expired selfie auto-purges on /drive/ access without manual admin click
-    selfie_res = tc.post(
+    selfie_res = user_tc.post(
         "/api/studio/jobs",
         data={
             "model_slug": "flux-kontext-dev",
@@ -254,13 +265,13 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
         files={"upload": ("selfie.jpg", _sample_jpg_bytes(), "image/jpeg")},
     )
     s_job_id = selfie_res.json()["job_id"]
-    s_out_url = tc.get(f"/api/studio/jobs/{s_job_id}").json()["output_url"]
+    s_out_url = user_tc.get(f"/api/studio/jobs/{s_job_id}").json()["output_url"]
     with tc.app.state.session_factory() as db:
         s_job = db.get(AIJob, s_job_id)
         assert s_job is not None
         s_job.selfie_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         db.commit()
-    assert tc.get(s_out_url).status_code == 404
+    assert user_tc.get(s_out_url).status_code == 404
 
     # 5. Open reserved jobs count toward monthly plan INR ceiling
     from ecomr_app.ledger import LedgerError, reserve_credits
@@ -274,3 +285,61 @@ def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
             raise AssertionError("Expected monthly cap LedgerError")
         except LedgerError as exc:
             assert "cap exceeded" in str(exc)
+
+
+def test_auth_rbac_and_cross_user_drive_isolation(tmp_path: Path) -> None:
+    anon_tc, _ = _make_client(tmp_path, login_as=None)
+    app = anon_tc.app
+
+    # Unauthenticated visitors are redirected on HTML views and get 401 on APIs & Drive
+    assert anon_tc.get("/", follow_redirects=False).status_code == 303
+    assert anon_tc.get("/admin", follow_redirects=False).status_code == 303
+    assert anon_tc.get("/login").status_code == 200
+    assert anon_tc.post("/api/studio/trial").status_code == 401
+    assert anon_tc.post("/api/admin/settings", data={"key": "usd_inr_rate", "value": "90"}).status_code == 401
+    assert anon_tc.get("/drive/users/1/jobs/1/input.jpg").status_code == 401
+
+    # User A logs in and generates an image
+    user_a = TestClient(app)
+    assert user_a.post("/api/auth/login", data={"email": "pilot@lensbazaar.com", "password": "pilot-dev-pass"}).status_code == 200
+    assert user_a.post("/api/studio/topup-test", data={"pack_id": "pack_starter"}).status_code == 200
+    job_a = user_a.post(
+        "/api/studio/jobs",
+        data={"model_slug": "flux-kontext-dev", "prompt": "White studio photo", "rights_confirmed": "true"},
+        files={"upload": ("a.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert job_a.status_code == 200
+    job_a_id = job_a.json()["job_id"]
+    out_a = job_a.json()["output_url"]
+    assert user_a.get(out_a).status_code == 200
+
+    # Regular user A cannot access admin panel or admin mutations (403)
+    assert user_a.get("/admin").status_code == 403
+    assert user_a.post("/api/admin/settings", data={"key": "usd_inr_rate", "value": "90"}).status_code == 403
+    assert user_a.post("/api/admin/purge-selfies").status_code == 403
+
+    # User B signs up as a separate tenant -> cannot read User A's Drive file or job (403)
+    user_b = TestClient(app)
+    signup_b = user_b.post(
+        "/api/auth/signup",
+        data={
+            "email": "storeb@example.com",
+            "phone": "+919999000002",
+            "password": "storeb-password",
+            "full_name": "Store B",
+        },
+    )
+    assert signup_b.status_code == 201
+    assert user_b.get(out_a).status_code == 403
+    assert user_b.get(f"/api/studio/jobs/{job_a_id}").status_code == 403
+
+    # Admin can access /admin and inspect User A's job/file for moderation
+    admin_tc = TestClient(app)
+    assert admin_tc.post("/api/auth/login", data={"email": "admin@ecomr.com", "password": "admin-dev-pass"}).status_code == 200
+    assert admin_tc.get("/admin").status_code == 200
+    assert admin_tc.get(out_a).status_code == 200
+    assert admin_tc.get(f"/api/studio/jobs/{job_a_id}").status_code == 200
+
+    # Logout revokes session
+    assert user_b.post("/api/auth/logout").status_code == 200
+    assert user_b.get("/api/auth/me").status_code == 401

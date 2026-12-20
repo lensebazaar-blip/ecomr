@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "ecomr.db"
@@ -38,3 +38,16 @@ def get_storage_dir() -> Path:
     path = Path(os.environ.get("ECOMR_STORAGE_DIR", str(Path(__file__).resolve().parent.parent / "data" / "drive")))
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def ensure_schema_upgrades(engine) -> None:
+    """Idempotently add columns introduced after initial table creation (SQLite & PostgreSQL)."""
+    insp = inspect(engine)
+    if "users" not in insp.get_table_names():
+        return
+    cols = {c["name"] for c in insp.get_columns("users")}
+    with engine.begin() as conn:
+        if "role" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(32) NOT NULL DEFAULT 'user'"))
+        if "password_hash" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255) NOT NULL DEFAULT ''"))
