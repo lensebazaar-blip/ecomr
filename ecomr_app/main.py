@@ -132,6 +132,8 @@ def create_app(
         clean_phone = phone.strip()
         if not clean_email or "@" not in clean_email:
             raise HTTPException(status_code=400, detail="Valid email is required")
+        if clean_email == "admin@ecomr.com":
+            raise HTTPException(status_code=409, detail="Email is reserved")
         if not clean_phone:
             raise HTTPException(status_code=400, detail="Phone number is required")
         if not accept_policies:
