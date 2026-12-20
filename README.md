@@ -29,3 +29,17 @@ Standalone WaveSpeedAI batch runner, cost-to-the-paisa CSV logger, IT Rules 2026
 export WAVESPEED_API_KEY="..."
 .venv/bin/python -m ai_studio_stage1.run_stage1 --limit 20 --live
 ```
+
+## Phase 2: AI Studio, Credit Ledger, Redis+RQ & Compliance
+
+- `COMPLIANCE.md` — Every `Build` item (status + code path) and `Confirm` item (open questions for lawyer/CA).
+- `docker-compose.yml` — Runs `app` (FastAPI), `worker` (RQ), `postgres` (PostgreSQL 16), and `redis` (Redis 7).
+- `ecomr_app/` — Customer AI Studio (`/`), Admin AI Studio & Takedown Queue (`/admin`), reserve/charge/release credit ledger, trial caps, moderation, assistant spend confirmation, and 24-hour DPDP selfie purge.
+
+```bash
+# Local dev (SQLite + inline worker fallback, localhost only)
+.venv/bin/uvicorn ecomr_app.main:app --host 127.0.0.1 --port 8001
+
+# Full stack (PostgreSQL + Redis + RQ worker)
+docker compose up --build
+```
