@@ -40,6 +40,32 @@ def get_monthly_spend_inr(db: Session, user_id: int, now: datetime | None = None
     return Decimal(str(total or "0.00"))
 
 
+def get_open_reserved_inr(db: Session, user_id: int, now: datetime | None = None) -> Decimal:
+    """Sum estimated INR for this month's reserved jobs not yet charged or released."""
+    now = now or datetime.now(timezone.utc)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    settled_job_ids = (
+        db.query(CreditLedgerEntry.job_id)
+        .filter(
+            CreditLedgerEntry.user_id == user_id,
+            CreditLedgerEntry.entry_type.in_(("charge", "release")),
+            CreditLedgerEntry.job_id.isnot(None),
+        )
+        .subquery()
+    )
+    total = (
+        db.query(func.coalesce(func.sum(CreditLedgerEntry.amount_inr), Decimal("0.00")))
+        .filter(
+            CreditLedgerEntry.user_id == user_id,
+            CreditLedgerEntry.entry_type == "reserve",
+            CreditLedgerEntry.created_at >= month_start,
+            ~CreditLedgerEntry.job_id.in_(db.query(settled_job_ids.c.job_id)),
+        )
+        .scalar()
+    )
+    return Decimal(str(total or "0.00"))
+
+
 def get_daily_trial_spend_inr(db: Session, now: datetime | None = None) -> Decimal:
     now = now or datetime.now(timezone.utc)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -137,10 +163,12 @@ def reserve_credits(
 
     plan_cap = get_plan_cap_inr(db, user.plan_tier)
     monthly_spend = get_monthly_spend_inr(db, user.id)
-    if monthly_spend + estimated_cost_inr > plan_cap:
+    open_reserved = get_open_reserved_inr(db, user.id)
+    committed_spend = monthly_spend + open_reserved
+    if committed_spend + estimated_cost_inr > plan_cap:
         raise LedgerError(
             f"Monthly ₹ cap exceeded for {user.plan_tier} plan "
-            f"(spent ₹{monthly_spend:.2f} + ₹{estimated_cost_inr:.2f} > cap ₹{plan_cap:.2f})."
+            f"(committed ₹{committed_spend:.2f} + ₹{estimated_cost_inr:.2f} > cap ₹{plan_cap:.2f})."
         )
 
     entry = CreditLedgerEntry(
@@ -148,7 +176,7 @@ def reserve_credits(
         job_id=job_id,
         entry_type="reserve",
         credits_delta=-credits,
-        amount_inr=Decimal("0.00"),
+        amount_inr=estimated_cost_inr,
         note=f"Reserved {credits} credits for job #{job_id}",
     )
     db.add(entry)
