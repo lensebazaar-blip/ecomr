@@ -198,3 +198,79 @@ def test_admin_panel_settings_and_abuse_takedown_queue(tmp_path: Path) -> None:
     upd = tc.post("/api/admin/settings", data={"key": "assistant_spend_cap_credits", "value": "150"})
     assert upd.status_code == 200
     assert tc.get("/").status_code == 200
+
+
+def test_review_hardening_fixes(tmp_path: Path, monkeypatch) -> None:
+    tc, _ = _make_client(tmp_path)
+
+    # 1. Invalid numeric setting rejected and panels remain healthy
+    bad_rate = tc.post("/api/admin/settings", data={"key": "usd_inr_rate", "value": "85,00"})
+    assert bad_rate.status_code == 400
+    assert tc.get("/").status_code == 200
+    assert tc.get("/admin").status_code == 200
+
+    # 2. Test credit top-up blocked when WAVESPEED_API_KEY is configured
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_live_test_key")
+    blocked_topup = tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"})
+    assert blocked_topup.status_code == 403
+    monkeypatch.delenv("WAVESPEED_API_KEY")
+
+    # 3. Normal top-up + job -> takedown unpublishes output file
+    assert tc.post("/api/studio/topup-test", data={"pack_id": "pack_starter"}).status_code == 200
+    job_res = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Studio lens photo",
+            "rights_confirmed": "true",
+        },
+        files={"upload": ("sku.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    assert job_res.status_code == 200
+    job_id = job_res.json()["job_id"]
+    out_url = tc.get(f"/api/studio/jobs/{job_id}").json()["output_url"]
+    assert tc.get(out_url).status_code == 200
+
+    rep = tc.post(
+        "/api/compliance/abuse-report",
+        data={"reporter_email": "buyer@example.com", "target_id": f"job-{job_id}", "reason": "Counterfeit"},
+    )
+    report_id = rep.json()["report_id"]
+    td = tc.post(f"/api/admin/abuse-reports/{report_id}", data={"status": "taken_down"})
+    assert td.status_code == 200
+    assert td.json()["unpublished_job_id"] == job_id
+    assert tc.get(out_url).status_code == 404
+
+    # 4. Expired selfie auto-purges on /drive/ access without manual admin click
+    selfie_res = tc.post(
+        "/api/studio/jobs",
+        data={
+            "model_slug": "flux-kontext-dev",
+            "prompt": "Eyewear try-on",
+            "rights_confirmed": "true",
+            "is_selfie": "true",
+            "selfie_consent": "true",
+        },
+        files={"upload": ("selfie.jpg", _sample_jpg_bytes(), "image/jpeg")},
+    )
+    s_job_id = selfie_res.json()["job_id"]
+    s_out_url = tc.get(f"/api/studio/jobs/{s_job_id}").json()["output_url"]
+    with tc.app.state.session_factory() as db:
+        s_job = db.get(AIJob, s_job_id)
+        assert s_job is not None
+        s_job.selfie_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    assert tc.get(s_out_url).status_code == 404
+
+    # 5. Open reserved jobs count toward monthly plan INR ceiling
+    from ecomr_app.ledger import LedgerError, reserve_credits
+
+    with tc.app.state.session_factory() as db:
+        user = db.query(User).filter_by(email="pilot@lensbazaar.com").first()
+        assert user is not None
+        reserve_credits(db, user, job_id=9991, credits=10, estimated_cost_inr=Decimal("1000.00"))
+        try:
+            reserve_credits(db, user, job_id=9992, credits=10, estimated_cost_inr=Decimal("600.00"))
+            raise AssertionError("Expected monthly cap LedgerError")
+        except LedgerError as exc:
+            assert "cap exceeded" in str(exc)
