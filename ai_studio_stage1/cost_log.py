@@ -12,6 +12,14 @@ from pathlib import Path
 
 PAISE_QUANT = Decimal("0.01")
 USD_QUANT = Decimal("0.000001")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_text(value: str) -> str:
+    """Neutralize leading spreadsheet formula characters in untrusted text columns."""
+    if value and value[0] in _FORMULA_PREFIXES:
+        return "'" + value
+    return value
 
 COST_LOG_FIELDS = [
     "timestamp_utc",
@@ -71,10 +79,10 @@ class CallRecord:
         inr, paise = usd_to_inr_and_paise(usd, self.usd_inr_rate)
         return {
             "timestamp_utc": ts,
-            "run_id": self.run_id,
+            "run_id": _sanitize_csv_text(self.run_id),
             "mode": self.mode,
-            "sku_id": self.sku_id,
-            "source_file": self.source_file,
+            "sku_id": _sanitize_csv_text(self.sku_id),
+            "source_file": _sanitize_csv_text(self.source_file),
             "provider": self.provider,
             "model_slug": self.model_slug,
             "model_id": self.model_id,
@@ -87,9 +95,9 @@ class CallRecord:
             "usd_inr_rate": f"{self.usd_inr_rate:.2f}",
             "elapsed_sec": f"{self.elapsed_sec:.3f}",
             "inference_ms": "" if self.inference_ms is None else str(self.inference_ms),
-            "task_id": self.task_id,
-            "local_output_path": self.local_output_path,
-            "error": self.error,
+            "task_id": _sanitize_csv_text(self.task_id),
+            "local_output_path": _sanitize_csv_text(self.local_output_path),
+            "error": _sanitize_csv_text(self.error),
         }
 
 
