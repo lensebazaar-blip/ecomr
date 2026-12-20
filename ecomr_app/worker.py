@@ -170,16 +170,23 @@ def execute_ai_job(
                 if job.simulate_failure:
                     break
 
+        billed_cost_inr = Decimal("0.00")
         if completed_output_url:
             cost_usd = Decimal(str(model.unit_price_usd))
             cost_inr, cost_paise = usd_to_inr_and_paise(cost_usd, usd_inr_rate)
             job.cost_usd = cost_usd
             job.cost_inr = cost_inr
             job.cost_paise = cost_paise
+            billed_cost_inr = cost_inr
         job.status = "failed"
         job.error = last_err
         job.completed_at = datetime.now(timezone.utc)
         db.commit()
         release_reserved_credits(
-            db, user_id=job.user_id, job_id=job.id, credits=job.credits_reserved, reason=last_err
+            db,
+            user_id=job.user_id,
+            job_id=job.id,
+            credits=job.credits_reserved,
+            reason=last_err,
+            billed_cost_inr=billed_cost_inr,
         )

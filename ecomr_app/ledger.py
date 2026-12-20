@@ -32,7 +32,7 @@ def get_monthly_spend_inr(db: Session, user_id: int, now: datetime | None = None
         db.query(func.coalesce(func.sum(CreditLedgerEntry.amount_inr), Decimal("0.00")))
         .filter(
             CreditLedgerEntry.user_id == user_id,
-            CreditLedgerEntry.entry_type == "charge",
+            CreditLedgerEntry.entry_type.in_(("charge", "release")),
             CreditLedgerEntry.created_at >= month_start,
         )
         .scalar()
@@ -222,6 +222,7 @@ def release_reserved_credits(
     job_id: int,
     credits: int,
     reason: str,
+    billed_cost_inr: Decimal = Decimal("0.00"),
 ) -> CreditLedgerEntry:
     """Idempotently release reserved credits back to the user when a job finally fails."""
     existing = (
@@ -237,7 +238,7 @@ def release_reserved_credits(
         job_id=job_id,
         entry_type="release",
         credits_delta=credits,
-        amount_inr=Decimal("0.00"),
+        amount_inr=billed_cost_inr,
         note=f"Released {credits} credits for failed job #{job_id}: {reason[:200]}",
     )
     db.add(entry)
