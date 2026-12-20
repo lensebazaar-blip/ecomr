@@ -181,6 +181,7 @@ class WaveSpeedClient:
                 )
 
             try:
+                self._limiter.acquire()
                 resp = self._client.get(url, headers={"Authorization": f"Bearer {self._api_key}"})
             except httpx.HTTPError as exc:
                 time.sleep(min(backoff, 15.0))
